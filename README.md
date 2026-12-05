@@ -1,4 +1,4 @@
-# check_hpe_fw
+# hpe-fw
 
 Tools that compare the installed firmware of HPE ProLiant servers (read with `ilorest`) with HPE's public Software Delivery Repository (SDR) catalog. Everything uses only the Python 3 standard library.
 
