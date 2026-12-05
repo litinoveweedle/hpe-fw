@@ -161,11 +161,12 @@ At least one action is required. Actions can be combined and always run in the o
 | :--- | :--- | :--- |
 | `--check` | | Read the inventory and HPE catalog, resolve severities and write `remote.json` and `local.json`. |
 | `--check-local` | | Write only `local.json` from the iLO inventory (no network). |
-| `--download` | | Download all eligible pending packages from `remote.json`; use `--firmware` to select one package. Existing files are reused. |
-| `--flash` | | Without `--firmware`, list eligible package filenames. With `--firmware`, flash that one already downloaded package using `ilorest flashfwpkg`. |
+| `--download` | | Download all eligible pending packages from `remote.json`; repeat `--firmware` to select multiple packages in order. Existing files are reused. |
+| `--flash` | | Without `--firmware`, list eligible package filenames. With one `--firmware`, flash it using `ilorest flashfwpkg`; repeat `--firmware` to upload and queue multiple packages in the specified order. |
 | `--store-dir` | `/var/lib/hpe_fw` | Where `local.json`, `remote.json`, `metadata/`, `cache/` and `packages/` live. |
 | `--download-dir` | `<store-dir>/packages` | Where packages are stored. |
-| `--firmware` | | Exact package filename shown by `--check`. With `--download` or `--flash`, select exactly that pending package. `--download --flash` requires it. |
+| `--firmware` | | Exact package filename shown by `--check`. Repeat to select multiple packages; for `--flash`, their argument order is the queue order. `--download --flash` requires at least one. |
+| `--tpmover` | `False` | Pass iLOrest's TPM override option to the flash or task-queue commands. |
 | `--ignore` | | Case-insensitive regex of component names to exclude (repeatable). |
 | `--min-severity` | | Handle only these severities: `critical`, `recommended`, `optional`, `unknown` (repeatable). |
 | `--verify-checksum` | `False` | With `--download`: verify against the SHA-256 in the package's JSON sidecar and skip packages without one. |
@@ -173,22 +174,38 @@ At least one action is required. Actions can be combined and always run in the o
 | `--repo-url` | *Auto-built* | Full URL to `fwrepo.json` (e.g. an internal mirror). |
 | `--cache-ttl` | `3600` | Catalog and sidecar cache lifetime in seconds. |
 | `--timeout` | `60` | Timeout in seconds for commands and each HTTPS request. |
-| `--flash-timeout` | `1800` | Timeout in seconds for each `ilorest` flash. |
+| `--flash-timeout` | `1800` | Timeout in seconds for each `ilorest` flash or repository upload. |
 
 A lock file prevents overlapping runs. Exit code `0` on success or in `--flash` preview mode, `1` if a check, download or flash failed, `2` if an action could not start (for example no `remote.json`, an invalid `--firmware`, or `--download --flash` without a selection).
 
 ---
 
+## Recommended Manual Upgrade Order
+
+For manual firmware maintenance, this is a general starting order:
+
+1. **iLO (BMC) first.** Update iLO before System ROM (BIOS) when the applicable HPE release notes allow it. A current management controller supports the subsequent firmware update and monitoring workflow.
+2. **System ROM and platform firmware.** Update System ROM and related platform firmware—such as SPS or Innovation Engine—after iLO. When the packages are intended to be coordinated, stage them in the same maintenance window and follow the required package order.
+3. **Storage controllers and I/O devices.** Update Smart Array/storage controllers, NICs, and drive/backplane firmware after the core management and platform firmware.
+
+This order is guidance, not a universal dependency rule. Server-specific HPE advisories, package release notes, and package prerequisites (including `minimum_active_version` bridge requirements) take precedence. The manager does not infer dependencies between components; when queueing multiple packages, the order of repeated `--firmware` arguments is the queue order.
+
+---
+
 ## Downloading and flashing firmware
 
-`--download` and `--flash` first read the live inventory and update `local.json`, then compare it with `remote.json` (so run `--check` beforehand or include it in the same invocation). Because the inventory is always current, they never act on outdated versions. `--download` downloads all eligible packages unless `--firmware` selects one. `--flash` without `--firmware` lists eligible packages but does not flash; pass an exact filename from `--check` to flash one already-downloaded package. Combining `--download --flash` also requires `--firmware` and acts only on that package. Run them on the server itself, as a user that may use `ilorest`.
+`--download` and `--flash` first read the live inventory and update `local.json`, then compare it with `remote.json` (so run `--check` beforehand or include it in the same invocation). Because the inventory is always current, they never act on outdated versions. `--download` downloads all eligible packages unless `--firmware` selects specific ones. `--flash` without `--firmware` lists eligible packages but does not flash. With one `--firmware`, it uses `ilorest flashfwpkg`; with multiple, it uploads all selected packages to the iLO repository and queues them in the order specified. HPE documents that iLOrest appends new tasks to the end of its task queue, so existing queued tasks run first ([taskqueue command](https://servermanagementportal.ext.hpe.com/docs/redfishclients/ilorest-userguide/ilorepositorycommands/#taskqueue-command)). The manager verifies that the selected packages appear in `Pending` state. Use `--tpmover` when the server has a TPM. Combining `--download --flash` requires at least one `--firmware`. Run these actions on the server itself, as a user that may use `ilorest`.
 
 ```bash
-hpe_fw_manage --check --download                        # stage all eligible packages
-hpe_fw_manage --download --firmware ilo5_323.fwpkg      # download one package
-hpe_fw_manage --flash                                   # list candidates; does not flash
-hpe_fw_manage --flash --firmware ilo5_323.fwpkg         # flash one downloaded package
-hpe_fw_manage --download --flash --firmware ilo5_323.fwpkg  # download and flash one package
+hpe_fw_manage --check --download                              # stage all eligible packages
+hpe_fw_manage --download --firmware ilo5_323.fwpkg            # download one package
+hpe_fw_manage --flash                                         # list candidates; does not flash
+hpe_fw_manage --flash --firmware ilo5_323.fwpkg               # flash one downloaded package
+hpe_fw_manage --download --flash --firmware ilo5_323.fwpkg    # download and flash one package
+hpe_fw_manage --flash --firmware U44_3.76_05_28_2026.fwpkg \
+  --firmware DL20ML30Gen10SPS_05.01.05.216.fwpkg              # queue ROM, then SPS
+hpe_fw_manage --flash --firmware U44_3.76_05_28_2026.fwpkg \
+  --firmware DL20ML30Gen10SPS_05.01.05.216.fwpkg --tpmover    # queue both with TPM override
 ```
 
 Example iLO 5 flash preview and single-package flash:
@@ -204,7 +221,8 @@ root@smart:/# hpe_fw_manage --flash --firmware ilo5_323.fwpkg
 ProLiant ML30 Gen10 / fwpp-gen10: 3 update(s) pending, 1 unresolved
 SKIPPED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
 FLASHING iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg) (reboot: no)
-FLASHED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg): update staged; check the iLO update task and reboot if required
+FLASHED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg): update staged; check the iLO update task.
+No server reboot is required according to package metadata.
 root@smart:/#
 ```
 
@@ -212,8 +230,10 @@ Safety rules (each skipped update prints the reason):
 
 * Only components matched by target **and** device class are handled; unresolved ones are never flashed.
 * Only `.fwpkg` packages are handled; `.rpm` packages are skipped. The iLO's `Updateable` flag is not checked; the iLO itself accepts or rejects the flash.
-* `--firmware` must exactly match a pending package filename shown by `--check`. A flash command can flash only one package; run it again to flash another.
-* `--flash --firmware FILE` skips a package that is not yet in the package directory; use `--download --flash --firmware FILE` to download and flash that one package.
+* Every `--firmware` value must exactly match an eligible pending package filename shown by `--check`; repeated values must be unique. For multiple packages, all local package files are checked before any upload, all packages are uploaded before queueing begins, and queue entries are created in argument order. If an upload fails, no task is queued; if queue creation fails partway through, tasks already queued remain in place.
+* Single-package `--flash --firmware FILE` skips a package that is not yet in the package directory; use `--download --flash --firmware FILE` to download and flash it. Multi-package queueing also requires all selected packages to be downloaded first.
+* New iLO task-queue entries are appended after existing tasks. The manager verifies the selected filenames are present in `Pending` state.
+* After a successful single-package flash or multi-package queue, the manager explicitly reports whether the manifest says a server reboot is required. If the reboot requirement is unknown, it tells the operator to check the package information before rebooting.
 * Downloads are not checksum-verified by default, because most packages have no published SHA-256. Use `--verify-checksum` to require it.
 * If the newest package requires a higher `minimum_active_version` than is installed, the
   manager selects the highest available package whose requirement is met. It labels this as

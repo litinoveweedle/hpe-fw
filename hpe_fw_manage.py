@@ -93,11 +93,11 @@ def skip_reason(update, args):
     return None
 
 
-def flash(ilorest_path, package_path, timeout):
-    """Flash a package with ilorest and return its (exit code, output)."""
+def run_ilorest(ilorest_path, command, timeout):
+    """Run an ilorest command and return its exit code and combined output."""
     try:
         proc = subprocess.run(
-            [ilorest_path, "flashfwpkg", package_path],
+            [ilorest_path, *command],
             capture_output=True, text=True, timeout=timeout,
         )
     except subprocess.TimeoutExpired:
@@ -105,6 +105,56 @@ def flash(ilorest_path, package_path, timeout):
     except OSError as exc:
         return 1, str(exc)
     return proc.returncode, (proc.stdout + proc.stderr).strip()
+
+
+def flash(ilorest_path, package_path, timeout, tpmover=False):
+    """Flash a package with ilorest and return its (exit code, output)."""
+    command = ["flashfwpkg", package_path]
+    if tpmover:
+        command.append("--tpmover")
+    return run_ilorest(ilorest_path, command, timeout)
+
+
+def parse_taskqueue(output):
+    """Extract task filenames and states from ilorest's taskqueue output."""
+    tasks = []
+    current = None
+    for line in output.splitlines():
+        line = line.strip()
+        if line.startswith("Task ") and line.endswith(":"):
+            if current is not None:
+                tasks.append(current)
+            current = {"filename": "", "state": ""}
+        elif current is not None and line.startswith("Filename:"):
+            current["filename"] = line.split(":", 1)[1].strip()
+        elif current is not None and line.startswith("State:"):
+            current["state"] = line.split(":", 1)[1].strip()
+    if current is not None:
+        tasks.append(current)
+    return tasks
+
+
+def reboot_requirement(update):
+    value = str(update["package"]["reboot"]).strip().lower()
+    if value in {"yes", "true", "required"}:
+        return "yes"
+    if value in {"no", "false", "not required"}:
+        return "no"
+    return "unknown"
+
+
+def print_reboot_notice(updates, queued=False):
+    reboot_updates = [update for update in updates if reboot_requirement(update) == "yes"]
+    unknown_updates = [update for update in updates if reboot_requirement(update) == "unknown"]
+    if reboot_updates:
+        names = ", ".join(update["component"]["name"] for update in reboot_updates)
+        action = "queued firmware updates" if queued else "staged firmware update"
+        print(f"REBOOT REQUIRED: reboot the server to apply the {action} for: {names}.")
+    elif not unknown_updates:
+        print("No server reboot is required according to package metadata.")
+    if unknown_updates:
+        names = ", ".join(update["component"]["name"] for update in unknown_updates)
+        print(f"Reboot requirement is unknown for: {names}; check package information before rebooting.")
 
 
 def describe(update):
@@ -144,13 +194,101 @@ def flash_selected(args, updates, ilorest_path):
             failures += 1
             continue
         print(f"FLASHING {title} (reboot: {pkg['reboot']})")
-        code, output = flash(ilorest_path, path, args.flash_timeout)
+        code, output = flash(ilorest_path, path, args.flash_timeout, args.tpmover)
         if code:
             print(f"FAILED {update['component']['name']}: ilorest exit {code}: {output}")
             failures += 1
         else:
-            print(f"FLASHED {title}: update staged; check the iLO update task and reboot if required")
+            print(f"FLASHED {title}: update staged; check the iLO update task.")
+            print_reboot_notice([update])
     return failures
+
+
+def queue_selected(args, updates, ilorest_path):
+    """Upload multiple packages, queue them in order, and verify pending state."""
+    packages = [
+        (update, os.path.join(args.download_dir, os.path.basename(update["package"]["filename"])))
+        for update in updates
+    ]
+    missing = [(update, path) for update, path in packages if not os.path.isfile(path)]
+    if missing:
+        for update, _ in missing:
+            print(f"SKIPPED {describe(update)}: package not downloaded (run --download)")
+        return 1
+
+    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue"], args.timeout)
+    if code:
+        print(f"ERROR: Cannot inspect iLO task queue (ilorest exit {code}): {output}")
+        return 1
+
+    existing_pending = {
+        task["filename"]
+        for task in parse_taskqueue(output)
+        if task["state"].lower() in {"pending", "running"}
+    }
+    duplicates = [
+        update["package"]["filename"]
+        for update, _ in packages
+        if os.path.basename(update["package"]["filename"]) in existing_pending
+    ]
+    if duplicates:
+        print("ERROR: These packages already have pending iLO tasks: " + ", ".join(duplicates))
+        return 1
+
+    for update, path in packages:
+        title = describe(update)
+        print(f"UPLOADING {title} to iLO repository")
+        code, output = run_ilorest(
+            ilorest_path,
+            ["uploadcomp", "--forceupload", "--component", path],
+            args.flash_timeout,
+        )
+        if code:
+            print(f"FAILED upload {update['package']['filename']}: ilorest exit {code}: {output}")
+            return 1
+        print(f"UPLOADED {title} to iLO repository")
+
+    for update, _ in packages:
+        filename = os.path.basename(update["package"]["filename"])
+        command = ["taskqueue", "create", filename]
+        if args.tpmover:
+            command.append("--tpmover")
+        print(f"QUEUEING {describe(update)}")
+        code, output = run_ilorest(ilorest_path, command, args.timeout)
+        if code:
+            print(f"FAILED queueing {filename}: ilorest exit {code}: {output}")
+            print("Earlier taskqueue entries, if any, remain queued.")
+            return 1
+        print(f"QUEUED {filename}")
+
+    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue"], args.timeout)
+    if code:
+        print(f"ERROR: Firmware tasks were submitted, but the queue could not be verified "
+              f"(ilorest exit {code}): {output}")
+        return 1
+
+    tasks = parse_taskqueue(output)
+    pending = {
+        task["filename"]
+        for task in tasks
+        if task["state"].lower() == "pending"
+    }
+    not_pending = [
+        update["package"]["filename"]
+        for update, _ in packages
+        if os.path.basename(update["package"]["filename"]) not in pending
+    ]
+    if not_pending:
+        print("ERROR: Could not verify these packages in Pending state: " + ", ".join(not_pending))
+        print(output)
+        return 1
+
+    for update, _ in packages:
+        print(f"VERIFIED {update['package']['filename']} [Pending]")
+
+    print(f"UPDATE SCHEDULED: {len(packages)} package(s) queued in the requested order.")
+    print_reboot_notice(updates, queued=True)
+    return 0
 
 
 def run(args):
@@ -204,15 +342,16 @@ def act(args, installed, notes):
         else:
             selected.append(update)
 
-    if args.firmware is not None:
-        matches = [update for update in selected if update["package"]["filename"] == args.firmware]
-        if not matches:
-            print(f"ERROR: {args.firmware} is not an eligible pending firmware package; "
-                  "use the filename printed by --check")
+    if args.firmware:
+        updates_by_filename = {update["package"]["filename"]: update for update in selected}
+        unmatched = [filename for filename in args.firmware if filename not in updates_by_filename]
+        if unmatched:
+            print("ERROR: These are not eligible pending firmware packages: "
+                  + ", ".join(unmatched) + "; use filenames printed by --check")
             return 2
-        selected = matches[:1]
+        selected = [updates_by_filename[filename] for filename in args.firmware]
 
-    if args.flash and args.firmware is None:
+    if args.flash and not args.firmware:
         for update in selected:
             pkg = update["package"]
             path = os.path.join(args.download_dir, os.path.basename(pkg["filename"]))
@@ -226,6 +365,8 @@ def act(args, installed, notes):
         if failures:
             return 1
     if args.flash:
+        if len(selected) > 1:
+            return queue_selected(args, selected, args.ilorest_path)
         return 1 if flash_selected(args, selected, args.ilorest_path) else 0
     return 0
 
@@ -237,11 +378,13 @@ def main():
     parser.add_argument("--check-local", action="store_true",
                         help="Write only local.json from the iLO inventory (no network)")
     parser.add_argument("--download", action="store_true",
-                        help="Download all pending packages, or select one with --firmware")
+                        help="Download all pending packages, or select packages with repeated --firmware")
     parser.add_argument("--flash", action="store_true",
-                        help="List eligible packages; use --firmware FILE to flash exactly one downloaded package")
-    parser.add_argument("--firmware", default=None,
-                        help="Exact package filename from --check (selects one package for --download/--flash)")
+                        help="List eligible packages; flash one or queue multiple selected packages")
+    parser.add_argument("--firmware", action="append", default=None,
+                        help="Exact package filename from --check; repeat to select multiple packages in order")
+    parser.add_argument("--tpmover", action="store_true",
+                        help="Pass ilorest --tpmover when flashing or queueing firmware")
     parser.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="Directory for local.json, remote.json, caches and packages")
     parser.add_argument("--download-dir", default=None, help="Package directory (default: <store-dir>/packages)")
     parser.add_argument("--gen-slug", default=None, help="Override SDR slug (e.g. fwpp-gen10)")
@@ -254,14 +397,19 @@ def main():
                         help="With --download: verify against the SHA-256 in the package's JSON sidecar "
                              "and skip packages that have none")
     parser.add_argument("--timeout", type=int, default=60, help="Command and HTTP timeout in seconds")
-    parser.add_argument("--flash-timeout", type=int, default=1800, help="Timeout for each ilorest flash in seconds")
+    parser.add_argument("--flash-timeout", type=int, default=1800,
+                        help="Timeout for each ilorest flash or repository upload in seconds")
     args = parser.parse_args()
-    if args.firmware is not None and not (args.download or args.flash):
+    if args.firmware and not (args.download or args.flash):
         parser.error("--firmware requires --download or --flash")
+    if args.firmware and len(args.firmware) != len(set(args.firmware)):
+        parser.error("--firmware filenames must not be repeated")
+    if args.tpmover and (not args.flash or not args.firmware):
+        parser.error("--tpmover requires --flash and at least one --firmware")
     if not (args.check or args.check_local or args.download or args.flash):
         parser.error("choose at least one of --check, --check-local, --download, --flash")
-    if args.download and args.flash and args.firmware is None:
-        parser.error("--download --flash requires --firmware to select exactly one package")
+    if args.download and args.flash and not args.firmware:
+        parser.error("--download --flash requires at least one --firmware")
     if args.timeout <= 0 or args.flash_timeout <= 0 or args.cache_ttl < 0:
         parser.error("timeouts must be positive and --cache-ttl non-negative")
     try:

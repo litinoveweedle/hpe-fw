@@ -155,6 +155,40 @@ class ManageTests(unittest.TestCase):
         self.assertIn("DOWNLOADED Other", output)
         flash.assert_not_called()
 
+    def test_download_with_multiple_firmware_preserves_argument_order(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        with mock.patch.object(fw, "download_package", side_effect=[True, True]) as download:
+            code, output, _, flash = self.run_manage(
+                "--download",
+                "--firmware", "sps.fwpkg",
+                "--firmware", "rom.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [os.path.basename(call.args[1]) for call in download.call_args_list],
+            ["sps.fwpkg", "rom.fwpkg"],
+        )
+        self.assertIn("DOWNLOADED SPS Firmware", output)
+        self.assertIn("DOWNLOADED System ROM", output)
+        flash.assert_not_called()
+
     def test_download_reuses_existing_package(self):
         self.refresh()
         self.run_manage("--download")
@@ -178,7 +212,33 @@ class ManageTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(os.path.basename(flash.call_args.args[1]), "ilo.fwpkg")
         self.assertIn("FLASHED iLO", output)
+        self.assertIn("No server reboot is required according to package metadata.", output)
         urlopen.assert_not_called()
+
+    def test_flash_success_reports_reboot_required_from_manifest(self):
+        catalog = package(reboot_required="yes")
+        self.run_manage("--check", catalog=catalog)
+        self.run_manage("--download", catalog=catalog)
+        code, output, _, _ = self.run_manage(
+            "--flash", "--firmware", "ilo.fwpkg", catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "REBOOT REQUIRED: reboot the server to apply the staged firmware update for: iLO.",
+            output,
+        )
+
+    def test_tpmover_is_passed_to_single_package_flash(self):
+        self.refresh()
+        self.run_manage("--download")
+        code, _, _, flash = self.run_manage(
+            "--flash", "--firmware", "ilo.fwpkg", "--tpmover")
+        self.assertEqual(code, 0)
+        flash.assert_called_once_with(
+            "/usr/sbin/ilorest",
+            os.path.join(self.store, "packages", "ilo.fwpkg"),
+            1800,
+            True,
+        )
 
     def test_download_and_flash_combined(self):
         self.refresh()
@@ -207,7 +267,7 @@ class ManageTests(unittest.TestCase):
              contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as exc:
             manage.main()
         self.assertEqual(exc.exception.code, 2)
-        self.assertIn("--download --flash requires --firmware", stderr.getvalue())
+        self.assertIn("--download --flash requires at least one --firmware", stderr.getvalue())
 
     def test_firmware_requires_download_or_flash(self):
         with mock.patch.object(sys, "argv", ["hpe_fw_manage.py", "--firmware", "ilo.fwpkg"]), \
@@ -221,7 +281,7 @@ class ManageTests(unittest.TestCase):
         code, output, urlopen, flash = self.run_manage(
             "--flash", "--firmware", "ilo5_323.fwpkg")
         self.assertEqual(code, 2)
-        self.assertIn("is not an eligible pending firmware package", output)
+        self.assertIn("not eligible pending firmware packages", output)
         urlopen.assert_not_called()
         flash.assert_not_called()
 
@@ -252,6 +312,162 @@ class ManageTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(os.path.basename(flash.call_args.args[1]), "other.fwpkg")
         self.assertIn("FLASHED Other", output)
+
+    def test_multiple_firmware_uploads_and_queues_in_requested_order(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+                "reboot_required": "yes",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+                "reboot_required": "yes",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        package_dir = os.path.join(self.store, "packages")
+        os.makedirs(package_dir)
+        for filename in catalog:
+            Path(package_dir, filename).write_bytes(PAYLOAD)
+
+        pending_queue = "Current Update Task Queue:\n"
+        verified_queue = (
+            "Current Update Task Queue:\n"
+            "Task Update-1 System ROM:\n"
+            "        Command: ApplyUpdate\n"
+            "        Filename: rom.fwpkg\n"
+            "        State:Pending\n"
+            "Task Update-2 SPS:\n"
+            "        Command: ApplyUpdate\n"
+            "        Filename: sps.fwpkg\n"
+            "        State:Pending\n"
+        )
+        responses = [
+            (0, pending_queue),
+            (0, "rom uploaded"),
+            (0, "sps uploaded"),
+            (0, "rom queued"),
+            (0, "sps queued"),
+            (0, verified_queue),
+        ]
+        with mock.patch.object(manage, "run_ilorest", side_effect=responses) as ilorest:
+            code, output, _, flash = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                "--tpmover",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            [call.args[1] for call in ilorest.call_args_list],
+            [
+                ["--nocache", "taskqueue"],
+                ["uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "rom.fwpkg")],
+                ["uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "sps.fwpkg")],
+                ["taskqueue", "create", "rom.fwpkg", "--tpmover"],
+                ["taskqueue", "create", "sps.fwpkg", "--tpmover"],
+                ["--nocache", "taskqueue"],
+            ],
+        )
+        self.assertIn("VERIFIED rom.fwpkg [Pending]", output)
+        self.assertIn("VERIFIED sps.fwpkg [Pending]", output)
+        self.assertIn(
+            "REBOOT REQUIRED: reboot the server to apply the queued firmware updates for: "
+            "System ROM, SPS Firmware.",
+            output,
+        )
+        flash.assert_not_called()
+
+    def test_multiple_firmware_upload_failure_does_not_queue_updates(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        package_dir = os.path.join(self.store, "packages")
+        os.makedirs(package_dir)
+        for filename in catalog:
+            Path(package_dir, filename).write_bytes(PAYLOAD)
+
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[(0, "Current Update Task Queue:"), (1, "upload failed")],
+        ) as ilorest:
+            code, output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED upload rom.fwpkg", output)
+        self.assertEqual(ilorest.call_count, 2)
+
+    def test_multiple_firmware_queue_failure_stops_later_tasks(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        package_dir = os.path.join(self.store, "packages")
+        os.makedirs(package_dir)
+        for filename in catalog:
+            Path(package_dir, filename).write_bytes(PAYLOAD)
+
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[
+                (0, "Current Update Task Queue:"),
+                (0, "rom uploaded"),
+                (0, "sps uploaded"),
+                (1, "queue rejected"),
+            ],
+        ) as ilorest:
+            code, output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("FAILED queueing rom.fwpkg", output)
+        self.assertIn("Earlier taskqueue entries, if any, remain queued", output)
+        self.assertEqual(ilorest.call_count, 4)
 
     def test_bridge_updates_progress_one_eligible_version_per_inventory_refresh(self):
         catalog = {
