@@ -69,7 +69,7 @@ def check_remote(args, installed, notes):
           f"{len(result['updates'])} pending update(s), {len(result['unresolved'])} unresolved")
     for update in result["updates"]:
         print(f"CHECKED {update['component']['name']}: {update['component']['version']} -> "
-              f"{update['package']['version']} [{update['severity']}]")
+              f"{update['package']['version']}{fw.bridge_note(update)} [{update['severity']}]")
     for item in result["current"]:
         print(f"CHECKED {item['name']}: {item['version']} [up to date]")
     for line in result["unresolved"]:
@@ -110,7 +110,8 @@ def flash(ilorest_path, package_path, timeout):
 
 def describe(update):
     inst, pkg = update["component"], update["package"]
-    return f"{inst['name']}: {inst['version']} -> {pkg['version']} [{update['severity']}] ({pkg['filename']})"
+    return (f"{inst['name']}: {inst['version']} -> {pkg['version']}{fw.bridge_note(update)} "
+            f"[{update['severity']}] ({pkg['filename']})")
 
 
 def download(args, updates, repo_url, notes):

@@ -59,6 +59,22 @@ class PluginTests(unittest.TestCase):
         self.assertIn("1 Critical", output)
         self.assertIn("iLO: 3.13 -> 3.14", output)
 
+    def test_reports_eligible_bridge_update(self):
+        catalog = {
+            "ilo-2.fwpkg": {
+                "version": "2.0", "target": ["abc"], "deviceclass": "ilo",
+                "minimum_active_version": "1.0",
+            },
+            "ilo-4.fwpkg": {
+                "version": "4.0", "target": ["abc"], "deviceclass": "ilo",
+                "minimum_active_version": "3.0",
+            },
+        }
+        code, output = self.run_check(
+            [inventory_item(version="1.0")], catalog, severities={"ilo-2.fwpkg": "recommended"})
+        self.assertEqual(code, plugin.STATE_WARNING)
+        self.assertIn("iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
+
     def test_missing_manifest_is_unknown_without_network(self):
         code, output = self.run_check([inventory_item()], {}, manifest=False)
         self.assertEqual(code, plugin.STATE_UNKNOWN)

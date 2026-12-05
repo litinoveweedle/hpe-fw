@@ -68,7 +68,7 @@ def main():
         severity, inst, pkg = update["severity"], update["component"], update["package"]
         label = "NO SEVERITY" if severity == "unknown" else severity.upper()
         finding = (
-            f"[{label}] {inst['name']}: {inst['version']} -> {pkg['version']} "
+            f"[{label}] {inst['name']}: {inst['version']} -> {pkg['version']}{fw.bridge_note(update)} "
             f"(Reboot: {pkg['reboot']}, File: {pkg['filename']})"
         )
         if severity == "unknown":

@@ -167,6 +167,56 @@ class ManageTests(unittest.TestCase):
         self.assertEqual(code, 0)
         flash.assert_called_once()
 
+    def test_bridge_updates_progress_one_eligible_version_per_inventory_refresh(self):
+        catalog = {
+            "ilo-2.fwpkg": {
+                "version": "2.0", "target": ["abc"], "deviceclass": "ilo",
+                "minimum_active_version": "1.0",
+            },
+            "ilo-3.fwpkg": {
+                "version": "3.0", "target": ["abc"], "deviceclass": "ilo",
+                "minimum_active_version": "2.0",
+            },
+            "ilo-4.fwpkg": {
+                "version": "4.0", "target": ["abc"], "deviceclass": "ilo",
+                "minimum_active_version": "3.0",
+            },
+        }
+
+        code, output, _, _ = self.run_manage("--check", inventory=component(version="1.0"), catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn("CHECKED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
+        code, output, _, flash = self.run_manage(
+            "--download", "--flash", inventory=component(version="1.0"), catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn("DOWNLOADED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
+        self.assertIn("FLASHED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
+        self.assertEqual(os.path.basename(flash.call_args.args[1]), "ilo-2.fwpkg")
+        self.assertEqual(self.packages(), ["ilo-2.fwpkg"])
+
+        code, output, _, _ = self.run_manage("--check", inventory=component(version="2.0"), catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn("CHECKED iLO: 2.0 -> 3.0 (bridge to 4.0; requires active 3.0)", output)
+        code, output, _, _ = self.run_manage("--check", inventory=component(version="3.0"), catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn("CHECKED iLO: 3.0 -> 4.0 [recommended]", output)
+        self.assertNotIn("bridge to", output)
+
+    def test_unmet_minimum_without_bridge_is_unresolved(self):
+        catalog = package(minimum_active_version="3.20")
+        code, output, _, _ = self.run_manage("--check", catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "CHECKED iLO: available updates require active version 3.20; "
+            "no eligible bridge package found [unresolved]",
+            output,
+        )
+        code, output, urlopen, flash = self.run_manage("--download", "--flash", catalog=catalog)
+        self.assertEqual(code, 0)
+        self.assertNotIn("DOWNLOADED", output)
+        urlopen.assert_not_called()
+        flash.assert_not_called()
+
     def test_dry_run_neither_downloads_nor_flashes(self):
         self.refresh()
         code, output, urlopen, flash = self.run_manage("--download", "--flash", "--dry-run")
@@ -206,7 +256,6 @@ class ManageTests(unittest.TestCase):
     def test_skips_unsafe_updates(self):
         cases = {
             "rpm package": (package("ilo.rpm"), []),
-            "below minimum": (package(minimum_active_version="3.20"), []),
             "not selected": (package(), ["--only", "^Other$"]),
             "severity": (package(), ["--min-severity", "critical"]),
         }

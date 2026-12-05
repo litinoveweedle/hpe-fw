@@ -342,8 +342,10 @@ def analyze(installed_items, repo_packages, severity_fn):
 
     severity_fn(package) returns (severity, reason). Returns
     {"updates": [...], "unresolved": [...], "current": [...], "matched": int}. Each update
-    holds the component, the newest package and its severity ("unknown" when unavailable);
-    "current" lists matched components that need no update.
+    holds the component, the newest currently eligible package and its severity ("unknown"
+    when unavailable). When a newer package requires a higher active version, the update
+    also includes that package as "bridge_target". "current" lists matched components that
+    need no update.
     """
     updates, unresolved, current, matched = [], [], [], 0
     for inst in installed_items:
@@ -360,13 +362,64 @@ def analyze(installed_items, repo_packages, severity_fn):
         if inst["parsed_version"] is None or any(p["parsed_version"] is None for p in matching_pkgs):
             unresolved.append(f"{inst['name']}: unsupported version format; cannot compare reliably")
             continue
-        latest = max(matching_pkgs, key=lambda p: (p["parsed_version"], p["filename"].endswith(".fwpkg")))
-        if latest["parsed_version"] > inst["parsed_version"]:
-            severity, reason = severity_fn(latest)
-            updates.append({"component": inst, "package": latest, "severity": severity, "reason": reason})
-        else:
+        newer = [p for p in matching_pkgs if p["parsed_version"] > inst["parsed_version"]]
+        if not newer:
             current.append(inst)
+            continue
+
+        latest = max(newer, key=lambda p: (p["parsed_version"], p["filename"].endswith(".fwpkg")))
+        eligible = []
+        blocked_minima = set()
+        invalid_minima = set()
+        for package in newer:
+            minimum = package.get("minimum_active_version", "")
+            parsed_minimum = parse_version(minimum) if minimum else None
+            if minimum and parsed_minimum is None:
+                invalid_minima.add(minimum)
+            elif parsed_minimum is None or parsed_minimum <= inst["parsed_version"]:
+                eligible.append(package)
+            else:
+                blocked_minima.add(minimum)
+
+        if not eligible:
+            if blocked_minima:
+                requirements = ", ".join(sorted(blocked_minima))
+                unresolved.append(
+                    f"{inst['name']}: available updates require active version {requirements}; "
+                    "no eligible bridge package found"
+                )
+            else:
+                requirements = ", ".join(sorted(invalid_minima))
+                unresolved.append(
+                    f"{inst['name']}: available updates have unparseable minimum_active_version "
+                    f"({requirements}); cannot choose a safe package"
+                )
+            continue
+
+        selected = max(
+            eligible,
+            key=lambda p: (p["parsed_version"], p["filename"].endswith(".fwpkg")),
+        )
+        severity, reason = severity_fn(selected)
+        bridge_target = latest if latest["parsed_version"] > selected["parsed_version"] else None
+        updates.append({
+            "component": inst,
+            "package": selected,
+            "severity": severity,
+            "reason": reason,
+            "bridge_target": bridge_target,
+        })
     return {"updates": updates, "unresolved": unresolved, "current": current, "matched": matched}
+
+
+def bridge_note(update):
+    """Describe the later package gated by a minimum active version, if any."""
+    target = update.get("bridge_target")
+    if not target:
+        return ""
+    minimum = target.get("minimum_active_version", "")
+    requirement = f"; requires active {minimum}" if minimum else ""
+    return f" (bridge to {target['version']}{requirement})"
 
 
 def sha256_for_package(package, repo_url, cache_dir, cache_ttl, timeout, notes):

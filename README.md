@@ -175,7 +175,12 @@ Safety rules (each skipped update prints the reason):
 * Only `.fwpkg` packages are handled; `.rpm` packages are skipped. The iLO's `Updateable` flag is not checked; the iLO itself accepts or rejects the flash.
 * `--flash` skips components whose package is not yet in the package directory; use `--download --flash` to do both.
 * Downloads are not checksum-verified by default, because most packages have no published SHA-256. Use `--verify-checksum` to require it.
-* Components below the package's `minimum_active_version` are skipped.
+* If the newest package requires a higher `minimum_active_version` than is installed, the
+  manager selects the highest available package whose requirement is met. It labels this as
+  a bridge and does not attempt later steps in the same run. After the bridge update is
+  successfully applied (and rebooted if required), run `--check` again to select the next
+  eligible package. If no eligible bridge package exists, the component is reported as
+  unresolved and is not downloaded or flashed.
 
 After flashing, check the iLO update task and reboot if the update requires it.
 
