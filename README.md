@@ -75,7 +75,7 @@ Run it as a user that can use `ilorest` (usually `root`). The files are written 
 @reboot       root  sleep 300 && /usr/local/bin/hpe_fw_manage --check-local >>/var/log/hpe_fw_manage.log 2>&1
 ```
 
-After flashing with `--flash`, run `--check-local` once the server has rebooted (the `@reboot` entry does this).
+After a successful flash with `--flash --firmware`, run `--check-local` once the server has rebooted (the `@reboot` entry does this).
 
 Run it once by hand first:
 ```bash
@@ -85,9 +85,9 @@ Example output:
 ```text
 CHECKED inventory: 17 component(s) written to local.json
 ProLiant ML30 Gen10 / fwpp-gen10: 206 candidate package(s), 3 pending update(s), 1 unresolved
-CHECKED Server Platform Services (SPS) Firmware: 5.1.5.5 -> 05.01.05.216 [recommended]
-CHECKED System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 [optional]
-CHECKED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended]
+CHECKED Server Platform Services (SPS) Firmware: 5.1.5.5 -> 05.01.05.216 (DL20ML30Gen10SPS_05.01.05.216.fwpkg) [recommended]
+CHECKED System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 (U44_3.76_05_28_2026.fwpkg) [optional]
+CHECKED iLO 5: 3.13 Apr 24 2025 -> 3.23 (ilo5_323.fwpkg) [recommended]
 CHECKED Power Management Controller Firmware: 1.1.4 [up to date]
 CHECKED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
 ```
@@ -162,12 +162,12 @@ At least one action is required. Actions can be combined and always run in the o
 | :--- | :--- | :--- |
 | `--check` | | Read the inventory and HPE catalog, resolve severities and write `remote.json` and `local.json`. |
 | `--check-local` | | Write only `local.json` from the iLO inventory (no network). |
-| `--download` | | Download the packages of pending updates from `remote.json`. Existing files are reused. |
-| `--flash` | | Flash one already downloaded component with `ilorest flashfwpkg`. Requires `--only` to match exactly one pending component. |
-| `--dry-run` | `False` | With `--download`/`--flash`: show what would be done. |
+| `--download` | | Download all eligible pending packages from `remote.json`; use `--firmware` to select one package. Existing files are reused. |
+| `--flash` | | Without `--firmware`, list eligible package filenames. With `--firmware`, flash that one already downloaded package using `ilorest flashfwpkg`. |
 | `--store-dir` | `/var/lib/hpe_fw` | Where `local.json`, `remote.json`, `metadata/`, `cache/` and `packages/` live. |
 | `--download-dir` | `<store-dir>/packages` | Where packages are stored. |
-| `--only` / `--ignore` | | Regex of component names to handle / exclude (repeatable). `--flash` requires `--only` to match exactly one pending component. |
+| `--firmware` | | Exact package filename shown by `--check`. With `--download` or `--flash`, select exactly that pending package. `--download --flash` requires it. |
+| `--ignore` | | Case-insensitive regex of component names to exclude (repeatable). |
 | `--min-severity` | | Handle only these severities: `critical`, `recommended`, `optional`, `unknown` (repeatable). |
 | `--verify-checksum` | `False` | With `--download`: verify against the SHA-256 in the package's JSON sidecar and skip packages without one. |
 | `--gen-slug` | *Auto-detected* | Override the SDR slug (e.g. `fwpp-gen10`). |
@@ -176,27 +176,28 @@ At least one action is required. Actions can be combined and always run in the o
 | `--timeout` | `60` | Timeout in seconds for commands and each HTTPS request. |
 | `--flash-timeout` | `1800` | Timeout in seconds for each `ilorest` flash. |
 
-A lock file prevents overlapping runs. Exit code `0` on success, `1` if a check, download or flash failed, `2` if `--download`/`--flash` could not start (for example no `remote.json`, or `--flash` did not select exactly one pending component).
+A lock file prevents overlapping runs. Exit code `0` on success or in `--flash` preview mode, `1` if a check, download or flash failed, `2` if an action could not start (for example no `remote.json`, an invalid `--firmware`, or `--download --flash` without a selection).
 
 ---
 
 ## Downloading and flashing firmware
 
-`--download` and `--flash` first read the live inventory and update `local.json`, then compare it with `remote.json` (so you need an earlier `--check`). Because the inventory is always current, they never act on outdated versions. Run them on the server itself, as a user that may use `ilorest`.
+`--download` and `--flash` first read the live inventory and update `local.json`, then compare it with `remote.json` (so run `--check` beforehand or include it in the same invocation). Because the inventory is always current, they never act on outdated versions. `--download` downloads all eligible packages unless `--firmware` selects one. `--flash` without `--firmware` lists eligible packages but does not flash; pass an exact filename from `--check` to flash one already-downloaded package. Combining `--download --flash` also requires `--firmware` and acts only on that package. Run them on the server itself, as a user that may use `ilorest`.
 
 ```bash
-hpe_fw_manage --check --download                  # e.g. from cron: stage packages ahead of time
-hpe_fw_manage --flash --dry-run --only '^iLO 5$'    # preview one component
-hpe_fw_manage --flash --only '^iLO 5$'              # flash one component
-hpe_fw_manage --download --flash --only '^iLO 5$'   # download and flash one component
+hpe_fw_manage --check --download                        # stage all eligible packages
+hpe_fw_manage --download --firmware ilo5_323.fwpkg      # download one package
+hpe_fw_manage --flash                                   # list candidates; does not flash
+hpe_fw_manage --flash --firmware ilo5_323.fwpkg         # flash one downloaded package
+hpe_fw_manage --download --flash --firmware ilo5_323.fwpkg  # download and flash one package
 ```
 
 Safety rules (each skipped update prints the reason):
 
 * Only components matched by target **and** device class are handled; unresolved ones are never flashed.
 * Only `.fwpkg` packages are handled; `.rpm` packages are skipped. The iLO's `Updateable` flag is not checked; the iLO itself accepts or rejects the flash.
-* `--flash` requires `--only` to match exactly one pending component; repeat the command to flash another component. `--download` can still handle multiple pending components.
-* `--flash` skips components whose package is not yet in the package directory; use `--download --flash` to do both.
+* `--firmware` must exactly match a pending package filename shown by `--check`. A flash command can flash only one package; run it again to flash another.
+* `--flash --firmware FILE` skips a package that is not yet in the package directory; use `--download --flash --firmware FILE` to download and flash that one package.
 * Downloads are not checksum-verified by default, because most packages have no published SHA-256. Use `--verify-checksum` to require it.
 * If the newest package requires a higher `minimum_active_version` than is installed, the
   manager selects the highest available package whose requirement is met. It labels this as

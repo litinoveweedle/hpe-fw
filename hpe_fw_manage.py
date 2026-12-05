@@ -5,12 +5,12 @@
                (HPE catalog candidates and severities)
 --check-local  write only local.json from the iLO inventory (no network)
 --download     download the packages of pending updates to <store>/packages
---flash        flash already downloaded packages with ilorest (never touches the network)
+--flash        list eligible packages; add --firmware FILE to flash one downloaded package
 
 Actions can be combined and always run in that order. Every run reads the live inventory
 first and updates local.json, so --download and --flash always see the current state; they
-need remote.json from an earlier --check. The Nagios plugin check_hpe_fw.py only reads
-local.json and remote.json.
+need remote.json from an earlier --check unless --check is included in the same invocation.
+The Nagios plugin check_hpe_fw.py only reads local.json and remote.json.
 """
 
 import argparse
@@ -69,7 +69,8 @@ def check_remote(args, installed, notes):
           f"{len(result['updates'])} pending update(s), {len(result['unresolved'])} unresolved")
     for update in result["updates"]:
         print(f"CHECKED {update['component']['name']}: {update['component']['version']} -> "
-              f"{update['package']['version']}{fw.bridge_note(update)} [{update['severity']}]")
+              f"{update['package']['version']}{fw.bridge_note(update)} "
+              f"({update['package']['filename']}) [{update['severity']}]")
     for item in result["current"]:
         print(f"CHECKED {item['name']}: {item['version']} [up to date]")
     for line in result["unresolved"]:
@@ -82,8 +83,6 @@ def skip_reason(update, args):
     inst, pkg = update["component"], update["package"]
     if not pkg["filename"].endswith(FLASHABLE_SUFFIX):
         return f"{pkg['filename']} is not an ilorest-flashable {FLASHABLE_SUFFIX} package"
-    if args.only and not any(p.search(inst["name"]) for p in args.only):
-        return "not selected by --only"
     if args.min_severity and update["severity"] not in args.min_severity:
         return f"severity '{update['severity']}' not in --min-severity"
     minimum = pkg["minimum_active_version"]
@@ -125,9 +124,6 @@ def download(args, updates, repo_url, notes):
             if not sha256:
                 print(f"SKIPPED {title}: no published SHA-256 to verify the download (--verify-checksum given)")
                 continue
-        if args.dry_run:
-            print(f"WOULD DOWNLOAD {title}")
-            continue
         try:
             downloaded = fw.download_package(fw.repo_file_url(repo_url, pkg["filename"]), dest, sha256, args.timeout)
         except RuntimeError as exc:
@@ -145,9 +141,7 @@ def flash_selected(args, updates, ilorest_path):
         path = os.path.join(args.download_dir, os.path.basename(pkg["filename"]))
         if not os.path.isfile(path):
             print(f"SKIPPED {title}: package not downloaded (run --download)")
-            continue
-        if args.dry_run:
-            print(f"WOULD FLASH {title} (reboot: {pkg['reboot']})")
+            failures += 1
             continue
         print(f"FLASHING {title} (reboot: {pkg['reboot']})")
         code, output = flash(ilorest_path, path, args.flash_timeout)
@@ -202,15 +196,6 @@ def act(args, installed, notes):
     for line in result["unresolved"]:
         print(f"SKIPPED {line} [unresolved]")
 
-    if args.flash:
-        flash_matches = [
-            update for update in result["updates"]
-            if any(pattern.search(update["component"]["name"]) for pattern in args.only)
-        ]
-        if len(flash_matches) != 1:
-            print(f"ERROR: --flash --only must match exactly one pending component; matched {len(flash_matches)}")
-            return 2
-
     selected = []
     for update in result["updates"]:
         reason = skip_reason(update, args)
@@ -219,12 +204,30 @@ def act(args, installed, notes):
         else:
             selected.append(update)
 
-    failures = 0
+    if args.firmware is not None:
+        matches = [update for update in selected if update["package"]["filename"] == args.firmware]
+        if not matches:
+            print(f"ERROR: {args.firmware} is not an eligible pending firmware package; "
+                  "use the filename printed by --check")
+            return 2
+        selected = matches[:1]
+
+    if args.flash and args.firmware is None:
+        for update in selected:
+            pkg = update["package"]
+            path = os.path.join(args.download_dir, os.path.basename(pkg["filename"]))
+            package_state = "downloaded" if os.path.isfile(path) else "not downloaded"
+            print(f"FLASH CANDIDATE {describe(update)} (reboot: {pkg['reboot']}; {package_state})")
+        print("WARNING: Preview only; nothing was flashed. Use --flash --firmware FILE to flash one package.")
+        return 0
+
     if args.download:
-        failures += download(args, selected, remote["repo_url"], notes)
+        failures = download(args, selected, remote["repo_url"], notes)
+        if failures:
+            return 1
     if args.flash:
-        failures += flash_selected(args, selected, args.ilorest_path)
-    return 1 if failures else 0
+        return 1 if flash_selected(args, selected, args.ilorest_path) else 0
+    return 0
 
 
 def main():
@@ -233,18 +236,18 @@ def main():
                         help="Write local.json (installed inventory) and remote.json (HPE catalog and severities)")
     parser.add_argument("--check-local", action="store_true",
                         help="Write only local.json from the iLO inventory (no network)")
-    parser.add_argument("--download", action="store_true", help="Download packages of pending updates")
+    parser.add_argument("--download", action="store_true",
+                        help="Download all pending packages, or select one with --firmware")
     parser.add_argument("--flash", action="store_true",
-                        help="Flash one downloaded component selected by --only")
-    parser.add_argument("--dry-run", action="store_true", help="With --download/--flash: only show what would be done")
+                        help="List eligible packages; use --firmware FILE to flash exactly one downloaded package")
+    parser.add_argument("--firmware", default=None,
+                        help="Exact package filename from --check (selects one package for --download/--flash)")
     parser.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="Directory for local.json, remote.json, caches and packages")
     parser.add_argument("--download-dir", default=None, help="Package directory (default: <store-dir>/packages)")
     parser.add_argument("--gen-slug", default=None, help="Override SDR slug (e.g. fwpp-gen10)")
     parser.add_argument("--repo-url", default=None, help="Override full URL to fwrepo.json")
     parser.add_argument("--cache-ttl", type=int, default=3600, help="Catalog/sidecar cache TTL in seconds")
     parser.add_argument("--ignore", action="append", default=[], help="Regex of component names to ignore")
-    parser.add_argument("--only", action="append", default=[],
-                        help="Regex; handle only matching components (required by --flash; must match exactly one pending component)")
     parser.add_argument("--min-severity", action="append", choices=["critical", "recommended", "optional", "unknown"],
                         help="Handle only these severities (repeatable)")
     parser.add_argument("--verify-checksum", action="store_true",
@@ -253,17 +256,18 @@ def main():
     parser.add_argument("--timeout", type=int, default=60, help="Command and HTTP timeout in seconds")
     parser.add_argument("--flash-timeout", type=int, default=1800, help="Timeout for each ilorest flash in seconds")
     args = parser.parse_args()
+    if args.firmware is not None and not (args.download or args.flash):
+        parser.error("--firmware requires --download or --flash")
     if not (args.check or args.check_local or args.download or args.flash):
         parser.error("choose at least one of --check, --check-local, --download, --flash")
+    if args.download and args.flash and args.firmware is None:
+        parser.error("--download --flash requires --firmware to select exactly one package")
     if args.timeout <= 0 or args.flash_timeout <= 0 or args.cache_ttl < 0:
         parser.error("timeouts must be positive and --cache-ttl non-negative")
     try:
         args.ignore = fw.compile_ignore_patterns(args.ignore)
-        args.only = fw.compile_ignore_patterns(args.only)
     except re.error as exc:
         parser.error(f"invalid regex: {exc}")
-    if args.flash and not args.only:
-        parser.error("--flash requires --only to match exactly one pending component")
 
     args.cache_dir = os.path.join(args.store_dir, "cache")
     args.download_dir = args.download_dir or os.path.join(args.store_dir, "packages")
