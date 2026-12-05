@@ -83,13 +83,27 @@ Run it once by hand first:
 ```
 Example output:
 ```text
+CHECKED inventory: 17 component(s) written to local.json
 ProLiant ML30 Gen10 / fwpp-gen10: 206 candidate package(s), 3 pending update(s), 1 unresolved
-CHECKED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended]
+CHECKED Server Platform Services (SPS) Firmware: 5.1.5.5 -> 05.01.05.216 [recommended]
 CHECKED System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 [optional]
-CHECKED SPS Firmware: 5.1.5.5 [up to date]
+CHECKED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended]
+CHECKED Power Management Controller Firmware: 1.1.4 [up to date]
 CHECKED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
 ```
 A failed check exits `1` and keeps the previous files. Only packages whose targets match the installed hardware are stored.
+
+Example download run when all three packages are already present:
+```bash
+/usr/local/bin/hpe_fw_manage --download
+```
+```text
+ProLiant ML30 Gen10 / fwpp-gen10: 3 update(s) pending, 1 unresolved
+SKIPPED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
+REUSED Server Platform Services (SPS) Firmware: 5.1.5.5 -> 05.01.05.216 [recommended] (DL20ML30Gen10SPS_05.01.05.216.fwpkg)
+REUSED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg)
+REUSED System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 [optional] (U44_3.76_05_28_2026.fwpkg)
+```
 
 ### 4. Test the plugin as the Nagios user
 ```bash
