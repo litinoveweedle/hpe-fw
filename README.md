@@ -190,6 +190,23 @@ hpe_fw_manage --flash --firmware ilo5_323.fwpkg         # flash one downloaded p
 hpe_fw_manage --download --flash --firmware ilo5_323.fwpkg  # download and flash one package
 ```
 
+Example iLO 5 flash preview and single-package flash:
+```text
+root@smart:/# hpe_fw_manage --flash
+ProLiant ML30 Gen10 / fwpp-gen10: 3 update(s) pending, 1 unresolved
+SKIPPED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
+FLASH CANDIDATE iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg) (reboot: no; downloaded)
+FLASH CANDIDATE Server Platform Services (SPS) Firmware: 5.1.5.5 -> 05.01.05.216 [recommended] (DL20ML30Gen10SPS_05.01.05.216.fwpkg) (reboot: yes; downloaded)
+FLASH CANDIDATE System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 [optional] (U44_3.76_05_28_2026.fwpkg) (reboot: yes; downloaded)
+WARNING: Preview only; nothing was flashed. Use --flash --firmware FILE to flash one package.
+root@smart:/# hpe_fw_manage --flash --firmware ilo5_323.fwpkg
+ProLiant ML30 Gen10 / fwpp-gen10: 3 update(s) pending, 1 unresolved
+SKIPPED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
+FLASHING iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg) (reboot: no)
+FLASHED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended] (ilo5_323.fwpkg): update staged; check the iLO update task and reboot if required
+root@smart:/#
+```
+
 Safety rules (each skipped update prints the reason):
 
 * Only components matched by target **and** device class are handled; unresolved ones are never flashed.
