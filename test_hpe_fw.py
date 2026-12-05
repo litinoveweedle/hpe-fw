@@ -87,7 +87,7 @@ class InventoryTests(unittest.TestCase):
         with mock.patch.object(fw, "run_command_json", return_value=[]) as run:
             self.assertEqual(fw.get_local_inventory("/usr/sbin/ilorest", timeout=12), [])
         run.assert_called_once_with(
-            ["/usr/sbin/ilorest", "get", "--select", "SoftwareInventory.", "--json"],
+            ["/usr/sbin/ilorest", "--nocache", "get", "--select", "SoftwareInventory.", "--json"],
             timeout=12,
         )
 
@@ -101,7 +101,7 @@ class InventoryTests(unittest.TestCase):
             result = fw.detect_generation_slug("/usr/sbin/ilorest")
         self.assertEqual(result, ("ProLiant DL380 Gen10", "fwpp-gen10"))
         run.assert_called_once_with(
-            ["/usr/sbin/ilorest", "get", "Model", "--select", "ComputerSystem.", "--json"],
+            ["/usr/sbin/ilorest", "--nocache", "get", "Model", "--select", "ComputerSystem.", "--json"],
             timeout=30,
         )
 

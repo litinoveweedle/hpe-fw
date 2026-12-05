@@ -80,7 +80,7 @@ def run_command_json(cmd_list, timeout=60):
 def get_local_inventory(ilorest_path, timeout=60):
     """Get installed firmware inventory using HPE ilorest."""
     return run_command_json(
-        [ilorest_path, "get", "--select", "SoftwareInventory.", "--json"],
+        [ilorest_path, "--nocache", "get", "--select", "SoftwareInventory.", "--json"],
         timeout=timeout,
     )
 
@@ -172,7 +172,7 @@ def detect_generation_slug(ilorest_path, timeout=30, notes=None):
     """Detect the server generation from its iLO model or local DMI."""
     errors = []
     try:
-        cmd = [ilorest_path, "get", "Model", "--select", "ComputerSystem.", "--json"]
+        cmd = [ilorest_path, "--nocache", "get", "Model", "--select", "ComputerSystem.", "--json"]
         cs_data = run_command_json(cmd, timeout=timeout)
         model_str = ""
         if isinstance(cs_data, list) and cs_data and isinstance(cs_data[0], dict):

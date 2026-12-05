@@ -13,6 +13,7 @@ The plugin never contacts HPE, so it stays fast and cannot hit NRPE timeouts or 
 ## Features
 
 * **Offline plugin:** reads only two files in `<store-dir>`: `local.json` (installed firmware inventory) and `remote.json` (candidate packages from the HPE catalog and their severities). It never calls `ilorest` or contacts the iLO, so it can run every few minutes and the Nagios user needs only read access to the store. If either file is missing or unreadable the plugin returns `UNKNOWN`; there is no live fallback.
+* **Fresh iLO reads:** manager inventory and model queries invoke iLOrest with `--nocache` to avoid using its cached session or data.
 * **Staleness detection:** each file records when it was written. If either is older than `--max-age` (default 48 h) turns an otherwise `OK` result into `WARNING` with a `STALE` note, so a stopped cron job is noticed.
 * **Severity without large downloads:** the check job takes severity from the catalog, then the package's JSON sidecar, then the `type_of_change` value inside the `.fwpkg` (0 = Optional, 1 = Recommended, 2 = Critical). The last one is read with HTTP Range requests, so only a few hundred KB are fetched, not the whole 30+ MB package. Results are cached per package.
 * **Careful matching:** requires both a shared target UUID and an equal HPE device class. Components with target matches but missing class information, or with unsupported version formats, are reported as unresolved instead of guessed.
