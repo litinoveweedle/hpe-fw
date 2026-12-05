@@ -1,0 +1,191 @@
+# check_hpe_fw
+
+Tools that compare the installed firmware of HPE ProLiant servers (read with `ilorest`) with HPE's public Software Delivery Repository (SDR) catalog. Everything uses only the Python 3 standard library.
+
+| Script | Role | Network |
+| :--- | :--- | :--- |
+| `hpe_fw_manage.py` | `--check` (cron) writes `local.json` and `remote.json`; `--download` fetches packages; `--flash` flashes them with `ilorest`. | HPE SDR (not for `--flash`) |
+| `check_hpe_fw.py` | Nagios/Icinga plugin. Compares the installed firmware (`local.json`) with the available firmware (`remote.json`). Needs no `ilorest` or iLO access. | **none** |
+| `hpe_fw.py` | Shared module used by all of the above. Must be installed next to them. | |
+
+The plugin never contacts HPE, so it stays fast and cannot hit NRPE timeouts or get the host rate-limited. All slow work happens in the check job.
+
+## Features
+
+* **Offline plugin:** reads only two files in `<store-dir>`: `local.json` (installed firmware inventory) and `remote.json` (candidate packages from the HPE catalog and their severities). It never calls `ilorest` or contacts the iLO, so it can run every few minutes and the Nagios user needs only read access to the store. If either file is missing or unreadable the plugin returns `UNKNOWN`; there is no live fallback.
+* **Staleness detection:** each file records when it was written. If either is older than `--max-age` (default 48 h) turns an otherwise `OK` result into `WARNING` with a `STALE` note, so a stopped cron job is noticed.
+* **Severity without large downloads:** the check job takes severity from the catalog, then the package's JSON sidecar, then the `type_of_change` value inside the `.fwpkg` (0 = Optional, 1 = Recommended, 2 = Critical). The last one is read with HTTP Range requests, so only a few hundred KB are fetched, not the whole 30+ MB package. Results are cached per package.
+* **Careful matching:** requires both a shared target UUID and an equal HPE device class. Components with target matches but missing class information, or with unsupported version formats, are reported as unresolved instead of guessed.
+* **Request caching:** catalog and sidecar requests are cached by URL, written atomically, failures are cached too (404s for the TTL, other errors back off for 15 minutes), and unknown severities are retried at most once a day.
+
+### Plugin states
+
+* `CRITICAL` (Exit `2`): a **Critical** update is available.
+* `WARNING` (Exit `1`): a **Recommended** or unknown-severity update is available, an **Optional** one with `--warn-on-optional`, or a file is stale.
+* `OK` (Exit `0`): at least one component matched and nothing alertable was found. Components without targets or catalog matches are not assessed.
+* `UNKNOWN` (Exit `3`): `local.json` or `remote.json` missing, no components matched, a comparison is unresolved, or an error occurred. Known Critical, Recommended and unknown-severity updates take precedence over unresolved comparisons.
+
+---
+
+## Prerequisites
+
+1. **OS:** Linux running on HPE ProLiant hardware (Gen10 and later; the catalog slug is detected from the model).
+2. **Python:** `>= 3.7`.
+3. **HPE CLI:** `ilorest`, in the `PATH` of every user that runs these scripts, executable by it and able to access iLO. Only `hpe_fw_manage.py` runs it; the plugin does not.
+4. **Network:** `hpe_fw_manage.py` needs outbound HTTPS to `https://downloads.linux.hpe.com`. The plugin does not.
+
+---
+
+## Installation
+
+### 1. Install `ilorest`
+
+* **Via PyPI:** `pip3 install ilorest`
+* **Via the HPE SDR repository:** follow the instructions for the `ilorest` project at `https://downloads.linux.hpe.com/sdr/repo/ilorest/`, then install the package with `dnf` or `apt`.
+
+Verify it as `root`:
+```bash
+ilorest get --select SoftwareInventory. --json
+```
+The scripts read `Name`, `Version`, `Updateable`, `Oem.Hpe.Targets` and `Oem.Hpe.DeviceClass`. Entries without targets or versions are excluded.
+
+### 2. Install the scripts
+```bash
+install -d /usr/local/lib/hpe_fw
+install -m 0644 hpe_fw.py /usr/local/lib/hpe_fw/
+install -m 0755 hpe_fw_manage.py check_hpe_fw.py /usr/local/lib/hpe_fw/
+ln -s /usr/local/lib/hpe_fw/hpe_fw_manage.py /usr/local/bin/hpe_fw_manage
+ln -s /usr/local/lib/hpe_fw/check_hpe_fw.py  /usr/local/lib/nagios/plugins/check_hpe_fw
+```
+All files live in `/usr/local/lib/hpe_fw/`, so the shared `hpe_fw.py` is found next to the real scripts even when they are started through the symlinks. The directory must be readable by the `nagios` user. *(On RHEL-based systems the plugin directory is typically `/usr/lib64/nagios/plugins/`.)* To upgrade, copy the three files again.
+
+### 3. Schedule the check job
+Run it as a user that can use `ilorest` (usually `root`). The files are written world-readable (`0644`) so the plugin can read them as `nagios`. `--check` does the network work (`remote.json`) and also updates `local.json`. After every boot, `--check-local` is enough to update the inventory right after a firmware installation and reboot, without network access:
+
+```cron
+17 */6 * * *  root  /usr/local/bin/hpe_fw_manage --check >/var/log/hpe_fw_manage.log 2>&1
+@reboot       root  sleep 300 && /usr/local/bin/hpe_fw_manage --check-local >>/var/log/hpe_fw_manage.log 2>&1
+```
+
+After flashing with `--flash`, run `--check-local` once the server has rebooted (the `@reboot` entry does this).
+
+Run it once by hand first:
+```bash
+/usr/local/bin/hpe_fw_manage --check
+```
+Example output:
+```text
+ProLiant ML30 Gen10 / fwpp-gen10: 206 candidate package(s), 3 pending update(s), 1 unresolved
+CHECKED iLO 5: 3.13 Apr 24 2025 -> 3.23 [recommended]
+CHECKED System ROM: U44 v3.60 (05/16/2025) -> 3.76_05-28-2026 [optional]
+CHECKED SPS Firmware: 5.1.5.5 [up to date]
+CHECKED HPE Ethernet 1Gb 2-port 361i Adapter - NIC: matching targets lack device-class information [unresolved]
+```
+A failed check exits `1` and keeps the previous files. Only packages whose targets match the installed hardware are stored.
+
+### 4. Test the plugin as the Nagios user
+```bash
+sudo -u nagios /usr/local/lib/nagios/plugins/check_hpe_fw
+```
+```text
+WARNING (fwpp-gen10 / fwpp-gen10): 0 Critical, 2 Recommended, 1 Optional, 0 unknown-severity updates; 0 unresolved (4/16 components matched) | critical=0 recommended=2 optional=1 unknown_severity=0 unresolved=0 matched=4 total=16 remote_age=120s local_age=120s
+[RECOMMENDED] iLO 5: 3.13 Apr 24 2025 -> 3.23 (Reboot: no, File: ilo5_323.fwpkg)
+```
+For a component that cannot be matched reliably, use `--ignore` to exclude it explicitly:
+
+```bash
+check_hpe_fw --ignore '^HPE Ethernet 1Gb 2-port 361i Adapter - NIC$'
+```
+Updates whose severity could not be determined show as `[NO SEVERITY]` and give `WARNING`.
+
+---
+
+## Nagios / NRPE Configuration
+
+### Client side (`/etc/nagios/nrpe.cfg` or `/etc/nagios/nrpe.d/hpe_fw.cfg`)
+```ini
+command[check_hpe_firmware]=/usr/local/lib/nagios/plugins/check_hpe_fw --max-age 172800
+```
+Restart NRPE: `systemctl restart nrpe` (or `nagios-nrpe-server` on Debian/Ubuntu).
+
+### Monitoring server side (`services.cfg`)
+```nagios
+define service {
+    use                     generic-service
+    hostgroup_name          hpe-proliant-servers
+    service_description     HPE Firmware Status
+    check_command           check_nrpe!check_hpe_firmware
+    check_interval          360
+    retry_interval          15
+    max_check_attempts      3
+}
+```
+
+---
+
+## CLI Reference
+
+### `check_hpe_fw.py`
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--store-dir` | `/var/lib/hpe_fw` | Directory written by `hpe_fw_manage.py --check`. |
+| `--max-age` | `172800` | Manifest age in seconds after which the result is at least `WARNING`. |
+| `--warn-on-optional` | `False` | Trigger `WARNING` even if only `Optional` updates exist. |
+| `--ignore` | `[]` | Case-insensitive regex of component names to exclude (repeatable). |
+
+### `hpe_fw_manage.py`
+At least one action is required. Actions can be combined and always run in the order check, download, flash.
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--check` | | Read the inventory and HPE catalog, resolve severities and write `remote.json` and `local.json`. |
+| `--check-local` | | Write only `local.json` from the iLO inventory (no network). |
+| `--download` | | Download the packages of pending updates from `remote.json`. Existing files are reused. |
+| `--flash` | | Flash already downloaded packages with `ilorest flashfwpkg`. Never touches the network. |
+| `--dry-run` | `False` | With `--download`/`--flash`: show what would be done. |
+| `--store-dir` | `/var/lib/hpe_fw` | Where `local.json`, `remote.json`, `metadata/`, `cache/` and `packages/` live. |
+| `--download-dir` | `<store-dir>/packages` | Where packages are stored. |
+| `--only` / `--ignore` | | Regex of component names to handle / exclude (repeatable). |
+| `--min-severity` | | Handle only these severities: `critical`, `recommended`, `optional`, `unknown` (repeatable). |
+| `--verify-checksum` | `False` | With `--download`: verify against the SHA-256 in the package's JSON sidecar and skip packages without one. |
+| `--gen-slug` | *Auto-detected* | Override the SDR slug (e.g. `fwpp-gen10`). |
+| `--repo-url` | *Auto-built* | Full URL to `fwrepo.json` (e.g. an internal mirror). |
+| `--cache-ttl` | `3600` | Catalog and sidecar cache lifetime in seconds. |
+| `--timeout` | `60` | Timeout in seconds for commands and each HTTPS request. |
+| `--flash-timeout` | `1800` | Timeout in seconds for each `ilorest` flash. |
+
+A lock file prevents overlapping runs. Exit code `0` on success, `1` if a check, download or flash failed, `2` if `--download`/`--flash` could not start (for example no `remote.json`).
+
+---
+
+## Downloading and flashing firmware
+
+`--download` and `--flash` first read the live inventory and update `local.json`, then compare it with `remote.json` (so you need an earlier `--check`). Because the inventory is always current, they never act on outdated versions. Run them on the server itself, as a user that may use `ilorest`.
+
+```bash
+hpe_fw_manage --check --download                  # e.g. from cron: stage packages ahead of time
+hpe_fw_manage --flash --dry-run                     # preview
+hpe_fw_manage --flash --only '^iLO 5$'              # flash one component
+hpe_fw_manage --download --flash --min-severity critical
+```
+
+Safety rules (each skipped update prints the reason):
+
+* Only components matched by target **and** device class are handled; unresolved ones are never flashed.
+* Only `.fwpkg` packages are handled; `.rpm` packages are skipped. The iLO's `Updateable` flag is not checked; the iLO itself accepts or rejects the flash.
+* `--flash` skips components whose package is not yet in the package directory; use `--download --flash` to do both.
+* Downloads are not checksum-verified by default, because most packages have no published SHA-256. Use `--verify-checksum` to require it.
+* Components below the package's `minimum_active_version` are skipped.
+
+After flashing, check the iLO update task and reboot if the update requires it.
+
+---
+
+## Troubleshooting
+
+* **`UNKNOWN: .../remote.json not found` (or `local.json`):** `hpe_fw_manage.py --check` has not run yet, or the plugin user cannot read `--store-dir`.
+* **`STALE: remote.json refreshed ...` / `STALE: local.json refreshed ...`:** the cron job stopped or keeps failing. Run `hpe_fw_manage.py --check` by hand and read its output.
+* **`UNKNOWN: ilorest not found ...` or an iLO access error from `hpe_fw_manage.py`:** check `PATH` and that `ilorest` can run and access iLO as the user running it; local access may require root.
+* **Plugin still shows old versions after a flash:** `local.json` is only updated by `hpe_fw_manage.py`; run `--check-local` after the reboot.
+* **`[NO SEVERITY]`:** neither the catalog, the sidecar nor the package XML gave a severity (see the `metadata/<package>.json` file in the store). It is retried once a day.
+* **Behind an HTTP proxy:** export `https_proxy` for `hpe_fw_manage.py`; `urllib.request` honors the standard proxy variables.
