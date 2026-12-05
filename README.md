@@ -55,8 +55,6 @@ Run these commands as `root`. Set `PLUGIN_DIR` to the plugin directory used by y
 cd /usr/local/lib
 git clone https://github.com/litinoveweedle/hpe-fw.git
 cd hpe-fw
-chmod 0644 hpe_fw.py
-chmod 0755 hpe_fw_manage.py check_hpe_fw.py
 PLUGIN_DIR=/usr/local/lib/nagios/plugins
 # On many RHEL-based systems, use /usr/lib64/nagios/plugins instead.
 install -d /usr/local/bin "$PLUGIN_DIR"
@@ -65,7 +63,7 @@ ln -s /usr/local/lib/hpe-fw/hpe_fw_manage.py /usr/local/bin/hpe_fw_manage
 # Link Nagios/Icinga plugin to the appropriate directory
 ln -s /usr/local/lib/hpe-fw/check_hpe_fw.py "$PLUGIN_DIR/check_hpe_fw"
 ```
-All files live in `/usr/local/lib/hpe-fw/`, so the shared `hpe_fw.py` is found next to the real scripts even when they are started through the symlinks. The directory must be readable by the `nagios` user. To upgrade an existing clone, run `git -C /usr/local/lib/hpe-fw pull --ff-only` as `root`; this updates the checkout without creating a merge commit. The installation and symlink commands above are for the initial setup.
+The command scripts are tracked as executable in Git, so no `chmod` is needed. All files live in `/usr/local/lib/hpe-fw/`, so the shared `hpe_fw.py` is found next to the real scripts even when they are started through the symlinks. The directory must be readable by the `nagios` user. To upgrade an existing clone, run `git -C /usr/local/lib/hpe-fw pull --ff-only` as `root`; this updates the checkout without creating a merge commit. The installation and symlink commands above are for the initial setup.
 
 ### 3. Schedule the check job
 Run it as a user that can use `ilorest` (usually `root`). The files are written world-readable (`0644`) so the plugin can read them as `nagios`. `--check` does the network work (`remote.json`) and also updates `local.json`. After every boot, `--check-local` is enough to update the inventory right after a firmware installation and reboot, without network access:
