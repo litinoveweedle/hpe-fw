@@ -121,7 +121,8 @@ class ManageTests(unittest.TestCase):
     def test_download_and_flash_need_a_manifest(self):
         for action in ("--download", "--flash"):
             with self.subTest(action):
-                code, output, urlopen, flash = self.run_manage(action)
+                extra = ["--only", "^iLO$"] if action == "--flash" else []
+                code, output, urlopen, flash = self.run_manage(action, *extra)
                 self.assertEqual(code, 2)
                 self.assertIn("remote.json not found", output)
                 urlopen.assert_not_called()
@@ -145,7 +146,7 @@ class ManageTests(unittest.TestCase):
 
     def test_flash_never_downloads_and_skips_missing_package(self):
         self.refresh()
-        code, output, urlopen, flash = self.run_manage("--flash")
+        code, output, urlopen, flash = self.run_manage("--flash", "--only", "^iLO$")
         self.assertEqual(code, 0)
         self.assertIn("SKIPPED iLO", output)
         self.assertIn("not downloaded", output)
@@ -155,7 +156,7 @@ class ManageTests(unittest.TestCase):
     def test_flash_flashes_downloaded_package(self):
         self.refresh()
         self.run_manage("--download")
-        code, output, urlopen, flash = self.run_manage("--flash")
+        code, output, urlopen, flash = self.run_manage("--flash", "--only", "^iLO$")
         self.assertEqual(code, 0)
         self.assertEqual(os.path.basename(flash.call_args.args[1]), "ilo.fwpkg")
         self.assertIn("FLASHED iLO", output)
@@ -163,9 +164,32 @@ class ManageTests(unittest.TestCase):
 
     def test_download_and_flash_combined(self):
         self.refresh()
-        code, output, _, flash = self.run_manage("--download", "--flash")
+        code, output, _, flash = self.run_manage("--download", "--flash", "--only", "^iLO$")
         self.assertEqual(code, 0)
         flash.assert_called_once()
+
+    def test_flash_requires_exactly_one_pending_component(self):
+        catalog = {
+            "ilo.fwpkg": {
+                "version": "3.14", "target": ["abc"], "deviceclass": "ilo",
+            },
+            "other.fwpkg": {
+                "version": "2.0", "target": ["zzz"], "deviceclass": "other",
+            },
+        }
+        self.run_manage("--check", catalog=catalog)
+
+        code, output, _, flash = self.run_manage("--flash", "--only", ".*", catalog=catalog)
+        self.assertEqual(code, 2)
+        self.assertIn("--only must match exactly one pending component; matched 2", output)
+        flash.assert_not_called()
+
+    def test_flash_requires_only(self):
+        with mock.patch.object(sys, "argv", ["hpe_fw_manage.py", "--flash"]), \
+             contextlib.redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as exc:
+            manage.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("--flash requires --only", stderr.getvalue())
 
     def test_bridge_updates_progress_one_eligible_version_per_inventory_refresh(self):
         catalog = {
@@ -187,7 +211,8 @@ class ManageTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("CHECKED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
         code, output, _, flash = self.run_manage(
-            "--download", "--flash", inventory=component(version="1.0"), catalog=catalog)
+            "--download", "--flash", "--only", "^iLO$",
+            inventory=component(version="1.0"), catalog=catalog)
         self.assertEqual(code, 0)
         self.assertIn("DOWNLOADED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
         self.assertIn("FLASHED iLO: 1.0 -> 2.0 (bridge to 4.0; requires active 3.0)", output)
@@ -211,7 +236,7 @@ class ManageTests(unittest.TestCase):
             "no eligible bridge package found [unresolved]",
             output,
         )
-        code, output, urlopen, flash = self.run_manage("--download", "--flash", catalog=catalog)
+        code, output, urlopen, flash = self.run_manage("--download", catalog=catalog)
         self.assertEqual(code, 0)
         self.assertNotIn("DOWNLOADED", output)
         urlopen.assert_not_called()
@@ -219,7 +244,8 @@ class ManageTests(unittest.TestCase):
 
     def test_dry_run_neither_downloads_nor_flashes(self):
         self.refresh()
-        code, output, urlopen, flash = self.run_manage("--download", "--flash", "--dry-run")
+        code, output, urlopen, flash = self.run_manage(
+            "--download", "--flash", "--dry-run", "--only", "^iLO$")
         self.assertEqual(code, 0)
         self.assertIn("WOULD DOWNLOAD iLO", output)
         urlopen.assert_not_called()
@@ -229,7 +255,7 @@ class ManageTests(unittest.TestCase):
     def test_flash_failure_returns_error(self):
         self.refresh()
         self.run_manage("--download")
-        code, output, _, _ = self.run_manage("--flash", flash_result=(1, "bad"))
+        code, output, _, _ = self.run_manage("--flash", "--only", "^iLO$", flash_result=(1, "bad"))
         self.assertEqual(code, 1)
         self.assertIn("FAILED iLO: ilorest exit 1: bad", output)
 
@@ -262,7 +288,7 @@ class ManageTests(unittest.TestCase):
         for label, (catalog, extra) in cases.items():
             with self.subTest(label):
                 self.run_manage("--check", catalog=catalog)
-                code, output, urlopen, flash = self.run_manage("--download", "--flash", *extra, catalog=catalog)
+                code, output, urlopen, flash = self.run_manage("--download", *extra, catalog=catalog)
                 self.assertEqual(code, 0)
                 self.assertIn("SKIPPED iLO", output)
                 urlopen.assert_not_called()
@@ -276,8 +302,8 @@ class ManageTests(unittest.TestCase):
     def test_unresolved_components_are_never_flashed(self):
         inventory = [{"Name": "NIC", "Version": "1", "Oem": {"Hpe": {"Targets": ["abc"]}}}]
         self.refresh()
-        code, output, _, flash = self.run_manage("--download", "--flash", inventory=inventory)
-        self.assertEqual(code, 0)
+        code, output, _, flash = self.run_manage("--flash", "--only", "^NIC$", inventory=inventory)
+        self.assertEqual(code, 2)
         self.assertIn("SKIPPED NIC: matching targets lack device-class information [unresolved]", output)
         flash.assert_not_called()
 

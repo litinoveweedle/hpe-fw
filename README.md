@@ -4,7 +4,7 @@ Tools that compare the installed firmware of HPE ProLiant servers (read with `il
 
 | Script | Role | Network |
 | :--- | :--- | :--- |
-| `hpe_fw_manage.py` | `--check` (cron) writes `local.json` and `remote.json`; `--download` fetches packages; `--flash` flashes them with `ilorest`. | HPE SDR (not for `--flash`) |
+| `hpe_fw_manage.py` | `--check` (cron) writes `local.json` and `remote.json`; `--download` fetches packages; `--flash` flashes one selected package with `ilorest`. | HPE SDR (not for `--flash`) |
 | `check_hpe_fw.py` | Nagios/Icinga plugin. Compares the installed firmware (`local.json`) with the available firmware (`remote.json`). Needs no `ilorest` or iLO access. | **none** |
 | `hpe_fw.py` | Shared module used by all of the above. Must be installed next to them. | |
 
@@ -50,14 +50,22 @@ ilorest get --select SoftwareInventory. --json
 The scripts read `Name`, `Version`, `Updateable`, `Oem.Hpe.Targets` and `Oem.Hpe.DeviceClass`. Entries without targets or versions are excluded.
 
 ### 2. Install the scripts
+Run these commands as `root`. Set `PLUGIN_DIR` to the plugin directory used by your Nagios/Icinga installation; the value below is a common local path.
 ```bash
-install -d /usr/local/lib/hpe_fw
-install -m 0644 hpe_fw.py /usr/local/lib/hpe_fw/
-install -m 0755 hpe_fw_manage.py check_hpe_fw.py /usr/local/lib/hpe_fw/
-ln -s /usr/local/lib/hpe_fw/hpe_fw_manage.py /usr/local/bin/hpe_fw_manage
-ln -s /usr/local/lib/hpe_fw/check_hpe_fw.py  /usr/local/lib/nagios/plugins/check_hpe_fw
+cd /usr/local/lib
+git clone https://github.com/litinoveweedle/hpe-fw.git
+cd hpe-fw
+chmod 0644 hpe_fw.py
+chmod 0755 hpe_fw_manage.py check_hpe_fw.py
+PLUGIN_DIR=/usr/local/lib/nagios/plugins
+# On many RHEL-based systems, use /usr/lib64/nagios/plugins instead.
+install -d /usr/local/bin "$PLUGIN_DIR"
+# Link main script to the default PATH
+ln -s /usr/local/lib/hpe-fw/hpe_fw_manage.py /usr/local/bin/hpe_fw_manage
+# Link Nagios/Icinga plugin to the appropriate directory
+ln -s /usr/local/lib/hpe-fw/check_hpe_fw.py "$PLUGIN_DIR/check_hpe_fw"
 ```
-All files live in `/usr/local/lib/hpe_fw/`, so the shared `hpe_fw.py` is found next to the real scripts even when they are started through the symlinks. The directory must be readable by the `nagios` user. *(On RHEL-based systems the plugin directory is typically `/usr/lib64/nagios/plugins/`.)* To upgrade, copy the three files again.
+All files live in `/usr/local/lib/hpe-fw/`, so the shared `hpe_fw.py` is found next to the real scripts even when they are started through the symlinks. The directory must be readable by the `nagios` user. To upgrade an existing clone, run `git -C /usr/local/lib/hpe-fw pull --ff-only` as `root`; this updates the checkout without creating a merge commit. The installation and symlink commands above are for the initial setup.
 
 ### 3. Schedule the check job
 Run it as a user that can use `ilorest` (usually `root`). The files are written world-readable (`0644`) so the plugin can read them as `nagios`. `--check` does the network work (`remote.json`) and also updates `local.json`. After every boot, `--check-local` is enough to update the inventory right after a firmware installation and reboot, without network access:
@@ -141,11 +149,11 @@ At least one action is required. Actions can be combined and always run in the o
 | `--check` | | Read the inventory and HPE catalog, resolve severities and write `remote.json` and `local.json`. |
 | `--check-local` | | Write only `local.json` from the iLO inventory (no network). |
 | `--download` | | Download the packages of pending updates from `remote.json`. Existing files are reused. |
-| `--flash` | | Flash already downloaded packages with `ilorest flashfwpkg`. Never touches the network. |
+| `--flash` | | Flash one already downloaded component with `ilorest flashfwpkg`. Requires `--only` to match exactly one pending component. |
 | `--dry-run` | `False` | With `--download`/`--flash`: show what would be done. |
 | `--store-dir` | `/var/lib/hpe_fw` | Where `local.json`, `remote.json`, `metadata/`, `cache/` and `packages/` live. |
 | `--download-dir` | `<store-dir>/packages` | Where packages are stored. |
-| `--only` / `--ignore` | | Regex of component names to handle / exclude (repeatable). |
+| `--only` / `--ignore` | | Regex of component names to handle / exclude (repeatable). `--flash` requires `--only` to match exactly one pending component. |
 | `--min-severity` | | Handle only these severities: `critical`, `recommended`, `optional`, `unknown` (repeatable). |
 | `--verify-checksum` | `False` | With `--download`: verify against the SHA-256 in the package's JSON sidecar and skip packages without one. |
 | `--gen-slug` | *Auto-detected* | Override the SDR slug (e.g. `fwpp-gen10`). |
@@ -154,7 +162,7 @@ At least one action is required. Actions can be combined and always run in the o
 | `--timeout` | `60` | Timeout in seconds for commands and each HTTPS request. |
 | `--flash-timeout` | `1800` | Timeout in seconds for each `ilorest` flash. |
 
-A lock file prevents overlapping runs. Exit code `0` on success, `1` if a check, download or flash failed, `2` if `--download`/`--flash` could not start (for example no `remote.json`).
+A lock file prevents overlapping runs. Exit code `0` on success, `1` if a check, download or flash failed, `2` if `--download`/`--flash` could not start (for example no `remote.json`, or `--flash` did not select exactly one pending component).
 
 ---
 
@@ -164,15 +172,16 @@ A lock file prevents overlapping runs. Exit code `0` on success, `1` if a check,
 
 ```bash
 hpe_fw_manage --check --download                  # e.g. from cron: stage packages ahead of time
-hpe_fw_manage --flash --dry-run                     # preview
+hpe_fw_manage --flash --dry-run --only '^iLO 5$'    # preview one component
 hpe_fw_manage --flash --only '^iLO 5$'              # flash one component
-hpe_fw_manage --download --flash --min-severity critical
+hpe_fw_manage --download --flash --only '^iLO 5$'   # download and flash one component
 ```
 
 Safety rules (each skipped update prints the reason):
 
 * Only components matched by target **and** device class are handled; unresolved ones are never flashed.
 * Only `.fwpkg` packages are handled; `.rpm` packages are skipped. The iLO's `Updateable` flag is not checked; the iLO itself accepts or rejects the flash.
+* `--flash` requires `--only` to match exactly one pending component; repeat the command to flash another component. `--download` can still handle multiple pending components.
 * `--flash` skips components whose package is not yet in the package directory; use `--download --flash` to do both.
 * Downloads are not checksum-verified by default, because most packages have no published SHA-256. Use `--verify-checksum` to require it.
 * If the newest package requires a higher `minimum_active_version` than is installed, the

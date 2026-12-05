@@ -138,7 +138,7 @@ def download(args, updates, repo_url, notes):
     return failures
 
 
-def flash_all(args, updates, ilorest_path):
+def flash_selected(args, updates, ilorest_path):
     failures = 0
     for update in updates:
         pkg, title = update["package"], describe(update)
@@ -202,6 +202,15 @@ def act(args, installed, notes):
     for line in result["unresolved"]:
         print(f"SKIPPED {line} [unresolved]")
 
+    if args.flash:
+        flash_matches = [
+            update for update in result["updates"]
+            if any(pattern.search(update["component"]["name"]) for pattern in args.only)
+        ]
+        if len(flash_matches) != 1:
+            print(f"ERROR: --flash --only must match exactly one pending component; matched {len(flash_matches)}")
+            return 2
+
     selected = []
     for update in result["updates"]:
         reason = skip_reason(update, args)
@@ -214,7 +223,7 @@ def act(args, installed, notes):
     if args.download:
         failures += download(args, selected, remote["repo_url"], notes)
     if args.flash:
-        failures += flash_all(args, selected, args.ilorest_path)
+        failures += flash_selected(args, selected, args.ilorest_path)
     return 1 if failures else 0
 
 
@@ -225,7 +234,8 @@ def main():
     parser.add_argument("--check-local", action="store_true",
                         help="Write only local.json from the iLO inventory (no network)")
     parser.add_argument("--download", action="store_true", help="Download packages of pending updates")
-    parser.add_argument("--flash", action="store_true", help="Flash downloaded packages with ilorest")
+    parser.add_argument("--flash", action="store_true",
+                        help="Flash one downloaded component selected by --only")
     parser.add_argument("--dry-run", action="store_true", help="With --download/--flash: only show what would be done")
     parser.add_argument("--store-dir", default=DEFAULT_STORE_DIR, help="Directory for local.json, remote.json, caches and packages")
     parser.add_argument("--download-dir", default=None, help="Package directory (default: <store-dir>/packages)")
@@ -233,7 +243,8 @@ def main():
     parser.add_argument("--repo-url", default=None, help="Override full URL to fwrepo.json")
     parser.add_argument("--cache-ttl", type=int, default=3600, help="Catalog/sidecar cache TTL in seconds")
     parser.add_argument("--ignore", action="append", default=[], help="Regex of component names to ignore")
-    parser.add_argument("--only", action="append", default=[], help="Regex; handle only matching components")
+    parser.add_argument("--only", action="append", default=[],
+                        help="Regex; handle only matching components (required by --flash; must match exactly one pending component)")
     parser.add_argument("--min-severity", action="append", choices=["critical", "recommended", "optional", "unknown"],
                         help="Handle only these severities (repeatable)")
     parser.add_argument("--verify-checksum", action="store_true",
@@ -251,6 +262,8 @@ def main():
         args.only = fw.compile_ignore_patterns(args.only)
     except re.error as exc:
         parser.error(f"invalid regex: {exc}")
+    if args.flash and not args.only:
+        parser.error("--flash requires --only to match exactly one pending component")
 
     args.cache_dir = os.path.join(args.store_dir, "cache")
     args.download_dir = args.download_dir or os.path.join(args.store_dir, "packages")
