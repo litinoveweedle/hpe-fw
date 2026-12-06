@@ -1,6 +1,6 @@
 # hpe-fw
 
-Tools that compare the installed firmware of HPE ProLiant servers (read with `ilorest`) with HPE's public Software Delivery Repository (SDR) catalog. Everything uses only the Python 3 standard library.
+Tools for checking, monitoring and updating firmware on HPE ProLiant servers. The management script compares installed firmware, read using `ilorest`, with HPE’s public Software Delivery Repository (SDR) catalog. It can also download available updates and apply them using `ilorest`. The bundled Nagios/Icinga plugin reports update availability from locally stored data. Both checks can be scheduled to run periodically. The tools use only the Python 3 standard library.
 
 | Script | Role | Network |
 | :--- | :--- | :--- |
