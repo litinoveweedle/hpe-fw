@@ -16,6 +16,20 @@ PAYLOAD = b"firmware"
 SHA = hashlib.sha256(PAYLOAD).hexdigest()
 
 
+def ilorest_json(data):
+    return "Discovering data...Done\n" + json.dumps(data)
+
+
+def repository_record(filename, version, deviceclass, targets):
+    return {
+        "Filename": filename,
+        "Filepath": filename,
+        "Version": version,
+        "DeviceClass": deviceclass,
+        "Targets": targets,
+    }
+
+
 def component(name="iLO", version="3.13"):
     return [{"Name": name, "Version": version, "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "ilo"}}},
             {"Name": "Other", "Version": "1", "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "other"}}}]
@@ -336,23 +350,27 @@ class ManageTests(unittest.TestCase):
         for filename in catalog:
             Path(package_dir, filename).write_bytes(PAYLOAD)
 
-        pending_queue = "Current Update Task Queue:\n"
-        verified_queue = (
-            "Current Update Task Queue:\n"
-            "Task Update-1 System ROM:\n"
-            "        Command: ApplyUpdate\n"
-            "        Filename: rom.fwpkg\n"
-            "        State:Pending\n"
-            "Task Update-2 SPS:\n"
-            "        Command: ApplyUpdate\n"
-            "        Filename: sps.fwpkg\n"
-            "        State:Pending\n"
-        )
+        pending_queue = ilorest_json({})
+        empty_repository = ilorest_json({})
+        rom_repository = ilorest_json({
+            "rom-id": repository_record("rom.fwpkg", "2.0", "rom", ["abc"]),
+        })
+        full_repository = ilorest_json({
+            "rom-id": repository_record("rom.fwpkg", "2.0", "rom", ["abc"]),
+            "sps-id": repository_record("sps.fwpkg", "2.0", "sps", ["zzz"]),
+        })
+        verified_queue = ilorest_json({
+            "Update-1": {"Filename": "rom.fwpkg", "State": "Pending"},
+            "Update-2": {"Filename": "sps.fwpkg", "State": "Pending"},
+        })
         responses = [
             (0, pending_queue),
+            (0, empty_repository),
             (0, "rom uploaded"),
-            (0, "sps uploaded"),
+            (0, rom_repository),
             (0, "rom queued"),
+            (0, "sps uploaded"),
+            (0, full_repository),
             (0, "sps queued"),
             (0, verified_queue),
         ]
@@ -370,12 +388,15 @@ class ManageTests(unittest.TestCase):
         self.assertEqual(
             [call.args[1] for call in ilorest.call_args_list],
             [
-                ["--nocache", "taskqueue"],
-                ["uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "rom.fwpkg")],
-                ["uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "sps.fwpkg")],
-                ["taskqueue", "create", "rom.fwpkg", "--tpmover"],
-                ["taskqueue", "create", "sps.fwpkg", "--tpmover"],
-                ["--nocache", "taskqueue"],
+                ["--nocache", "taskqueue", "--json"],
+                ["--nocache", "listcomp", "--json"],
+                ["--nocache", "uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "rom.fwpkg")],
+                ["--nocache", "listcomp", "--json"],
+                ["--nocache", "taskqueue", "create", "rom.fwpkg", "--tpmover"],
+                ["--nocache", "uploadcomp", "--forceupload", "--component", os.path.join(package_dir, "sps.fwpkg")],
+                ["--nocache", "listcomp", "--json"],
+                ["--nocache", "taskqueue", "create", "sps.fwpkg", "--tpmover"],
+                ["--nocache", "taskqueue", "--json"],
             ],
         )
         self.assertIn("VERIFIED rom.fwpkg [Pending]", output)
@@ -411,7 +432,11 @@ class ManageTests(unittest.TestCase):
         with mock.patch.object(
             manage,
             "run_ilorest",
-            side_effect=[(0, "Current Update Task Queue:"), (1, "upload failed")],
+            side_effect=[
+                (0, ilorest_json({})),
+                (0, ilorest_json({})),
+                (1, "upload failed"),
+            ],
         ) as ilorest:
             code, output, _, _ = self.run_manage(
                 "--flash",
@@ -423,6 +448,182 @@ class ManageTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertIn("FAILED upload rom.fwpkg", output)
+        self.assertEqual(ilorest.call_count, 3)
+
+    def test_multiple_firmware_upload_not_visible_prevents_queue(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        package_dir = os.path.join(self.store, "packages")
+        os.makedirs(package_dir)
+        for filename in catalog:
+            Path(package_dir, filename).write_bytes(PAYLOAD)
+
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[
+                (0, ilorest_json({})),
+                (0, ilorest_json({})),
+                (0, "rom uploaded"),
+                (0, ilorest_json({})),
+            ],
+        ) as ilorest:
+            code, output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("rom.fwpkg", output)
+        self.assertIn("not represented in the iLO repository", output)
+        self.assertIn("No task was queued for this package", output)
+        self.assertEqual(ilorest.call_count, 4)
+
+    def test_multiple_firmware_retry_skips_queued_package_and_reuses_uploaded_package(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "2.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+
+        rom_complete = ilorest_json({
+            "Update-1": {"Filename": "rom.fwpkg", "State": "Complete"},
+        })
+        both_queued = ilorest_json({
+            "Update-1": {"Filename": "rom.fwpkg", "State": "Complete"},
+            "Update-2": {"Filename": "sps.zip", "State": "Pending"},
+        })
+        repository = ilorest_json({
+            "rom-id": repository_record("rom.fwpkg", "2.0", "rom", ["abc"]),
+            "sps-id": repository_record("sps.zip", "2.0", "sps", ["zzz"]),
+        })
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[
+                (0, rom_complete),
+                (0, repository),
+                (0, "SPS queued"),
+                (0, both_queued),
+            ],
+        ) as ilorest:
+            code, output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("ALREADY IN TASK QUEUE rom.fwpkg [Complete]", output)
+        self.assertIn("REUSING sps.zip already present in iLO repository", output)
+        self.assertIn("QUEUEING SPS Firmware", output)
+        self.assertEqual(
+            [call.args[1] for call in ilorest.call_args_list],
+            [
+                ["--nocache", "taskqueue", "--json"],
+                ["--nocache", "listcomp", "--json"],
+                ["--nocache", "taskqueue", "create", "sps.zip"],
+                ["--nocache", "taskqueue", "--json"],
+            ],
+        )
+
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[
+                (0, both_queued),
+                (0, repository),
+                (0, both_queued),
+            ],
+        ) as ilorest:
+            code, retry_output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 0)
+        self.assertIn("ALREADY IN TASK QUEUE rom.fwpkg [Complete]", retry_output)
+        self.assertIn("ALREADY IN TASK QUEUE sps.fwpkg [Pending]", retry_output)
+        self.assertEqual(
+            [call.args[1] for call in ilorest.call_args_list],
+            [
+                ["--nocache", "taskqueue", "--json"],
+                ["--nocache", "listcomp", "--json"],
+                ["--nocache", "taskqueue", "--json"],
+            ],
+        )
+
+    def test_nonpending_multi_firmware_requires_existing_queue_task(self):
+        inventory = [
+            {"Name": "System ROM", "Version": "2.0",
+             "Oem": {"Hpe": {"Targets": ["abc"], "DeviceClass": "rom"}}},
+            {"Name": "SPS Firmware", "Version": "1.0",
+             "Oem": {"Hpe": {"Targets": ["zzz"], "DeviceClass": "sps"}}},
+        ]
+        catalog = {
+            "rom.fwpkg": {
+                "target": ["abc"], "version": "2.0", "deviceclass": "rom",
+            },
+            "sps.fwpkg": {
+                "target": ["zzz"], "version": "2.0", "deviceclass": "sps",
+            },
+        }
+        self.run_manage("--check", inventory=inventory, catalog=catalog)
+        repository = ilorest_json({
+            "sps-id": repository_record("sps.zip", "2.0", "sps", ["zzz"]),
+        })
+
+        with mock.patch.object(
+            manage,
+            "run_ilorest",
+            side_effect=[
+                (0, ilorest_json({})),
+                (0, repository),
+            ],
+        ) as ilorest:
+            code, output, _, _ = self.run_manage(
+                "--flash",
+                "--firmware", "rom.fwpkg",
+                "--firmware", "sps.fwpkg",
+                inventory=inventory,
+                catalog=catalog,
+            )
+
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to requeue them: rom.fwpkg", output)
+        self.assertNotIn("UPLOADING", output)
+        self.assertNotIn("QUEUEING", output)
         self.assertEqual(ilorest.call_count, 2)
 
     def test_multiple_firmware_queue_failure_stops_later_tasks(self):
@@ -450,9 +651,12 @@ class ManageTests(unittest.TestCase):
             manage,
             "run_ilorest",
             side_effect=[
-                (0, "Current Update Task Queue:"),
+                (0, ilorest_json({})),
+                (0, ilorest_json({})),
                 (0, "rom uploaded"),
-                (0, "sps uploaded"),
+                (0, ilorest_json({
+                    "rom-id": repository_record("rom.fwpkg", "2.0", "rom", ["abc"]),
+                })),
                 (1, "queue rejected"),
             ],
         ) as ilorest:
@@ -466,8 +670,8 @@ class ManageTests(unittest.TestCase):
 
         self.assertEqual(code, 1)
         self.assertIn("FAILED queueing rom.fwpkg", output)
-        self.assertIn("Earlier taskqueue entries, if any, remain queued", output)
-        self.assertEqual(ilorest.call_count, 4)
+        self.assertIn("Previously queued tasks remain in place", output)
+        self.assertEqual(ilorest.call_count, 5)
 
     def test_bridge_updates_progress_one_eligible_version_per_inventory_refresh(self):
         catalog = {

@@ -15,6 +15,7 @@ The Nagios plugin check_hpe_fw.py only reads local.json and remote.json.
 
 import argparse
 import fcntl
+import json
 import os
 import re
 import subprocess
@@ -115,23 +116,92 @@ def flash(ilorest_path, package_path, timeout, tpmover=False):
     return run_ilorest(ilorest_path, command, timeout)
 
 
+def parse_ilorest_json(output, command):
+    """Parse JSON from an iLOrest command that may print a preamble."""
+    start = output.find("{")
+    if start == -1:
+        raise RuntimeError(f"{command} did not return a JSON object")
+    try:
+        data = json.loads(output[start:])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"{command} returned invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{command} returned JSON with an unexpected structure")
+    return data
+
+
 def parse_taskqueue(output):
-    """Extract task filenames and states from ilorest's taskqueue output."""
+    """Extract task filenames and states from taskqueue --json output."""
+    data = parse_ilorest_json(output, "taskqueue --json")
     tasks = []
-    current = None
-    for line in output.splitlines():
-        line = line.strip()
-        if line.startswith("Task ") and line.endswith(":"):
-            if current is not None:
-                tasks.append(current)
-            current = {"filename": "", "state": ""}
-        elif current is not None and line.startswith("Filename:"):
-            current["filename"] = line.split(":", 1)[1].strip()
-        elif current is not None and line.startswith("State:"):
-            current["state"] = line.split(":", 1)[1].strip()
-    if current is not None:
-        tasks.append(current)
+    for task in data.values():
+        if not isinstance(task, dict):
+            continue
+        filename = task.get("Filename")
+        state = task.get("State")
+        if isinstance(filename, str) and filename.strip() and isinstance(state, str):
+            tasks.append({
+                "filename": os.path.basename(filename.strip()),
+                "state": state.strip(),
+            })
     return tasks
+
+
+def parse_repository_components(output):
+    """Extract firmware identity and repository filenames from listcomp --json."""
+    data = parse_ilorest_json(output, "listcomp --json")
+    components = []
+    for component in data.values():
+        if not isinstance(component, dict):
+            continue
+        filename = component.get("Filepath") or component.get("Filename")
+        if not isinstance(filename, str) or not filename.strip():
+            continue
+        components.append({
+            "filename": os.path.basename(filename.strip()),
+            "version": str(component.get("Version") or "").strip(),
+            "deviceclass": fw.normalize_class(component.get("DeviceClass")),
+            "targets": fw.normalize_targets(component.get("Targets")),
+        })
+    return components
+
+
+def find_repository_component(update, components):
+    """Match a catalog package to its repository entry, including renamed files."""
+    package = update["package"]
+    filename = os.path.basename(package["filename"])
+    version = str(package.get("version") or "").strip()
+    deviceclass = fw.normalize_class(package.get("deviceclass"))
+    targets = fw.normalize_targets(package.get("targets"))
+    matches = [
+        component for component in components
+        if version
+        and deviceclass
+        and targets
+        and component["version"] == version
+        and component["deviceclass"] == deviceclass
+        and targets.issubset(component["targets"])
+    ]
+    exact = [component for component in matches if component["filename"] == filename]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise RuntimeError(f"Multiple iLO repository entries match {filename}")
+    if len(matches) == 1:
+        return matches[0]
+
+    source_stem = os.path.splitext(filename)[0].casefold()
+    stem_matches = [
+        component for component in matches
+        if os.path.splitext(component["filename"])[0].casefold() == source_stem
+    ]
+    if len(stem_matches) == 1:
+        return stem_matches[0]
+    if len(matches) > 1:
+        raise RuntimeError(
+            f"Multiple iLO repository entries match {filename} by version, device class, and targets"
+        )
+    return None
 
 
 def reboot_requirement(update):
@@ -205,88 +275,191 @@ def flash_selected(args, updates, ilorest_path):
 
 
 def queue_selected(args, updates, ilorest_path):
-    """Upload multiple packages, queue them in order, and verify pending state."""
+    """Reconcile selected packages with the iLO repository and task queue."""
     packages = [
-        (update, os.path.join(args.download_dir, os.path.basename(update["package"]["filename"])))
+        {
+            "update": update,
+            "source_filename": os.path.basename(update["package"]["filename"]),
+            "path": os.path.join(args.download_dir, os.path.basename(update["package"]["filename"])),
+            "repository": None,
+            "task": None,
+        }
         for update in updates
     ]
-    missing = [(update, path) for update, path in packages if not os.path.isfile(path)]
-    if missing:
-        for update, _ in missing:
-            print(f"SKIPPED {describe(update)}: package not downloaded (run --download)")
-        return 1
 
-    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue"], args.timeout)
+    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue", "--json"], args.timeout)
     if code:
         print(f"ERROR: Cannot inspect iLO task queue (ilorest exit {code}): {output}")
         return 1
 
-    existing_pending = {
-        task["filename"]
-        for task in parse_taskqueue(output)
-        if task["state"].lower() in {"pending", "running"}
-    }
-    duplicates = [
-        update["package"]["filename"]
-        for update, _ in packages
-        if os.path.basename(update["package"]["filename"]) in existing_pending
-    ]
-    if duplicates:
-        print("ERROR: These packages already have pending iLO tasks: " + ", ".join(duplicates))
+    try:
+        tasks = parse_taskqueue(output)
+    except RuntimeError as exc:
+        print(f"ERROR: Cannot parse iLO task queue: {exc}")
         return 1
 
-    for update, path in packages:
-        title = describe(update)
-        print(f"UPLOADING {title} to iLO repository")
-        code, output = run_ilorest(
-            ilorest_path,
-            ["uploadcomp", "--forceupload", "--component", path],
-            args.flash_timeout,
+    handled_states = {"pending", "running", "complete", "completed"}
+    for package in packages:
+        package["task"] = next(
+            (
+                task for task in tasks
+                if task["filename"] == package["source_filename"]
+                and task["state"].lower() in handled_states
+            ),
+            None,
         )
-        if code:
-            print(f"FAILED upload {update['package']['filename']}: ilorest exit {code}: {output}")
-            return 1
-        print(f"UPLOADED {title} to iLO repository")
 
-    for update, _ in packages:
-        filename = os.path.basename(update["package"]["filename"])
-        command = ["taskqueue", "create", filename]
+    packages_needing_repository_check = [
+        package for package in packages if package["task"] is None
+    ]
+    repository_components = []
+    if packages_needing_repository_check:
+        code, output = run_ilorest(ilorest_path, ["--nocache", "listcomp", "--json"], args.timeout)
+        if code:
+            print(f"ERROR: Cannot inspect the iLO repository "
+                  f"(ilorest exit {code}): {output}")
+            return 1
+        try:
+            repository_components = parse_repository_components(output)
+        except RuntimeError as exc:
+            print(f"ERROR: Cannot parse iLO repository listing: {exc}")
+            return 1
+
+    for package in packages_needing_repository_check:
+        try:
+            package["repository"] = find_repository_component(
+                package["update"], repository_components,
+            )
+        except RuntimeError as exc:
+            print(f"ERROR: {exc}")
+            return 1
+        if package["repository"]:
+            package["task"] = next(
+                (
+                    task for task in tasks
+                    if task["filename"] == package["repository"]["filename"]
+                    and task["state"].lower() in handled_states
+                ),
+                None,
+            )
+
+    missing = [
+        package for package in packages
+        if package["task"] is None
+        and package["repository"] is None
+        and not os.path.isfile(package["path"])
+    ]
+    no_longer_pending = [
+        package for package in packages
+        if package["update"].get("must_already_be_queued")
+        and package["task"] is None
+    ]
+    if no_longer_pending:
+        names = ", ".join(package["source_filename"] for package in no_longer_pending)
+        print("ERROR: These packages are no longer pending and have no matching task-queue "
+              f"entry; refusing to requeue them: {names}")
+        return 1
+    if missing:
+        for package in missing:
+            print(f"SKIPPED {describe(package['update'])}: package not downloaded (run --download)")
+        return 1
+
+    for package in packages:
+        update = package["update"]
+        filename = package["source_filename"]
+        if package["task"]:
+            print(f"ALREADY IN TASK QUEUE {filename} [{package['task']['state']}]; skipping")
+            continue
+
+        if package["repository"] is None:
+            title = describe(update)
+            print(f"UPLOADING {title} to iLO repository")
+            code, output = run_ilorest(
+                ilorest_path,
+                ["--nocache", "uploadcomp", "--forceupload", "--component", package["path"]],
+                args.flash_timeout,
+            )
+            if code:
+                print(f"FAILED upload {filename}: ilorest exit {code}: {output}")
+                return 1
+            print(f"UPLOADED {title} to iLO repository")
+
+            code, output = run_ilorest(
+                ilorest_path, ["--nocache", "listcomp", "--json"], args.timeout,
+            )
+            if code:
+                print(f"ERROR: Uploaded {filename}, but cannot verify it in the iLO repository "
+                      f"(ilorest exit {code}): {output}")
+                print("No task was queued for this package.")
+                return 1
+            try:
+                repository_components = parse_repository_components(output)
+                package["repository"] = find_repository_component(update, repository_components)
+            except RuntimeError as exc:
+                print(f"ERROR: Cannot verify uploaded package {filename}: {exc}")
+                print("No task was queued for this package.")
+                return 1
+            if package["repository"] is None:
+                print(f"ERROR: {filename} is not represented in the iLO repository after upload.")
+                print("No task was queued for this package.")
+                print(output)
+                return 1
+        else:
+            print(f"REUSING {package['repository']['filename']} already present in iLO repository")
+
+        repository_filename = package["repository"]["filename"]
+        command = ["--nocache", "taskqueue", "create", repository_filename]
         if args.tpmover:
             command.append("--tpmover")
         print(f"QUEUEING {describe(update)}")
         code, output = run_ilorest(ilorest_path, command, args.timeout)
         if code:
-            print(f"FAILED queueing {filename}: ilorest exit {code}: {output}")
-            print("Earlier taskqueue entries, if any, remain queued.")
+            print(f"FAILED queueing {repository_filename}: ilorest exit {code}: {output}")
+            print("Previously queued tasks remain in place.")
             return 1
-        print(f"QUEUED {filename}")
+        print(f"QUEUED {repository_filename}")
 
-    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue"], args.timeout)
+    code, output = run_ilorest(ilorest_path, ["--nocache", "taskqueue", "--json"], args.timeout)
     if code:
         print(f"ERROR: Firmware tasks were submitted, but the queue could not be verified "
               f"(ilorest exit {code}): {output}")
         return 1
 
-    tasks = parse_taskqueue(output)
-    pending = {
-        task["filename"]
-        for task in tasks
-        if task["state"].lower() == "pending"
-    }
-    not_pending = [
-        update["package"]["filename"]
-        for update, _ in packages
-        if os.path.basename(update["package"]["filename"]) not in pending
-    ]
-    if not_pending:
-        print("ERROR: Could not verify these packages in Pending state: " + ", ".join(not_pending))
+    try:
+        tasks = parse_taskqueue(output)
+    except RuntimeError as exc:
+        print(f"ERROR: Cannot parse iLO task queue after submission: {exc}")
+        return 1
+
+    final_states = {}
+    for package in packages:
+        filenames = {package["source_filename"]}
+        if package["repository"]:
+            filenames.add(package["repository"]["filename"])
+        package["task"] = next(
+            (
+                task for task in tasks
+                if task["filename"] in filenames
+                and task["state"].lower() in handled_states
+            ),
+            None,
+        )
+        if package["task"]:
+            final_states[package["source_filename"]] = package["task"]["state"]
+
+    not_queued = [package["source_filename"] for package in packages if package["task"] is None]
+    if not_queued:
+        print("ERROR: Could not verify these packages in Pending, Running, or Complete state: "
+              + ", ".join(not_queued))
         print(output)
         return 1
 
-    for update, _ in packages:
-        print(f"VERIFIED {update['package']['filename']} [Pending]")
+    for package in packages:
+        filename = package["source_filename"]
+        print(f"VERIFIED {filename} [{final_states[filename]}]")
 
-    print(f"UPDATE SCHEDULED: {len(packages)} package(s) queued in the requested order.")
+    print(f"UPDATE SCHEDULED: {len(packages)} package(s) confirmed in the task queue "
+          "(new tasks added in the requested order).")
     print_reboot_notice(updates, queued=True)
     return 0
 
@@ -344,12 +517,44 @@ def act(args, installed, notes):
 
     if args.firmware:
         updates_by_filename = {update["package"]["filename"]: update for update in selected}
-        unmatched = [filename for filename in args.firmware if filename not in updates_by_filename]
+        packages_by_filename = {
+            package["filename"]: package for package in remote["repo_packages"]
+        }
+        unmatched = []
+        ordered = []
+        for filename in args.firmware:
+            update = updates_by_filename.get(filename)
+            if update is not None:
+                ordered.append(update)
+                continue
+            package = packages_by_filename.get(filename)
+            if package is None or not args.flash or len(args.firmware) < 2:
+                unmatched.append(filename)
+                continue
+
+            matching_components = [
+                item for item in installed
+                if item["deviceclass"] == fw.normalize_class(package["deviceclass"])
+                and item["targets"].intersection(package["targets"])
+            ]
+            component = matching_components[0] if matching_components else {
+                "name": "Previously queued firmware",
+                "version": package["version"],
+                "parsed_version": fw.parse_version(package["version"]),
+                "targets": package["targets"],
+                "deviceclass": package["deviceclass"],
+            }
+            ordered.append({
+                "component": component,
+                "package": package,
+                "severity": fw.manifest_severity(remote, package),
+                "must_already_be_queued": True,
+            })
         if unmatched:
             print("ERROR: These are not eligible pending firmware packages: "
                   + ", ".join(unmatched) + "; use filenames printed by --check")
             return 2
-        selected = [updates_by_filename[filename] for filename in args.firmware]
+        selected = ordered
 
     if args.flash and not args.firmware:
         for update in selected:
@@ -361,11 +566,15 @@ def act(args, installed, notes):
         return 0
 
     if args.download:
-        failures = download(args, selected, remote["repo_url"], notes)
+        download_updates = [
+            update for update in selected
+            if not update.get("must_already_be_queued")
+        ]
+        failures = download(args, download_updates, remote["repo_url"], notes)
         if failures:
             return 1
     if args.flash:
-        if len(selected) > 1:
+        if args.firmware and len(args.firmware) > 1:
             return queue_selected(args, selected, args.ilorest_path)
         return 1 if flash_selected(args, selected, args.ilorest_path) else 0
     return 0
