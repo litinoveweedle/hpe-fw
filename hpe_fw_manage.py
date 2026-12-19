@@ -24,6 +24,7 @@ import time
 
 import hpe_fw as fw
 
+DEFAULT_ILOREST_PATH = "/usr/local/bin/ilorest"
 DEFAULT_STORE_DIR = "/var/lib/hpe_fw"
 FLASHABLE_SUFFIX = ".fwpkg"
 
@@ -468,7 +469,7 @@ def run(args):
     notes = []
     checking = args.check or args.check_local
     try:
-        args.ilorest_path = fw.find_ilorest()
+        args.ilorest_path = fw.find_ilorest(args.ilorest_path)
         installed = fw.extract_installed_items(fw.get_local_inventory(args.ilorest_path, timeout=args.timeout))
         if not installed:
             raise RuntimeError("No firmware items with target IDs and versions in ilorest output.")
@@ -582,6 +583,8 @@ def act(args, installed, notes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--ilorest-path", default=DEFAULT_ILOREST_PATH, 
+                        help="Specify the path to the IloRest executable")
     parser.add_argument("--check", action="store_true",
                         help="Write local.json (installed inventory) and remote.json (HPE catalog and severities)")
     parser.add_argument("--check-local", action="store_true",

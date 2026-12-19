@@ -19,7 +19,20 @@ SDR_REPO_ROOT = "/SDR/repo/"
 FWREPO_SUFFIX = "/current/fwrepodata/fwrepo.json"
 
 
-def find_ilorest():
+def find_ilorest(ilorest_path):
+    if ilorest_path:
+        """Check that ilorest_path exists and is executable or raise RuntimeError."""
+        path = shutil.which(ilorest_path)
+        if not path:
+            raise RuntimeError("ilorest executable ilorest_path not found or not executable")
+        return path
+    else:
+        """Return the ilorest executable found in PATH, or raise RuntimeError."""
+        path = shutil.which("ilorest")
+        if not path:
+            raise RuntimeError("ilorest not found or not executable in PATH")
+        return path
+
     """Return the ilorest executable found in PATH, or raise RuntimeError."""
     path = shutil.which("ilorest")
     if not path:
